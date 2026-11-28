@@ -25,14 +25,18 @@ public:
 
     // The session this window runs (see session.h).
     int sessionId {0};
-    bool isClaude {false};
+    SessionKind kind {SessionKind::Shell};
     std::string name;       // Automatic: the folder it is working in now.
     std::string customName; // Set with Session > Rename; wins over name.
     std::string dir;        // The folder the session started in.
-    std::string cwd;        // The folder Claude is in now, when known.
+    std::string cwd;        // The folder the agent is in now, when known.
     int workspace {0};      // Which workspace (desktop) it belongs to.
     SessionStatus status {SessionStatus::None};
     ConversationTitle description;  // What /resume calls the conversation.
+
+    bool isAgent() const noexcept { return isAgentKind(kind); }
+    bool isClaude() const noexcept { return kind == SessionKind::Claude; }
+    bool isAntigravity() const noexcept { return kind == SessionKind::Antigravity; }
 
     const std::string &displayName() const noexcept
         { return customName.empty() ? name : customName; }

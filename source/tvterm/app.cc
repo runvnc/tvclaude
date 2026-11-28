@@ -61,9 +61,12 @@ TCommandSet TVTermApp::tileCmds = []()
     return ts;
 }();
 
-// Claude's slash commands, as menu entries spread over the menus where
-// they fit. Each types its command into the Claude window in front.
-static const struct { const char *label; const char *command; } claudeCommands[] =
+// Slash commands for Claude Code and Antigravity CLI, as menu entries spread
+// over the menus where they fit. Each types its command into the window in
+// front; menus switch when focus moves between a Claude and an Antigravity window.
+struct SlashCommand { const char *label; const char *command; };
+
+static const SlashCommand claudeCommands[] =
 {
     {"~E~xport conversation...", "/export"},    // File
     {"~U~ndo (rewind)...", "/rewind"},          // Edit
@@ -95,13 +98,67 @@ static const struct { const char *label; const char *command; } claudeCommands[]
     {"Send ~f~eedback...", "/feedback"},
 };
 
-static TMenuItem &slashItem(const char *command)
+static const SlashCommand agyCommands[] =
+{
+    {"~F~ork conversation", "/fork"},           // File
+    {"Art~i~facts", "/artifact"},
+    {"~U~ndo...", "/undo"},                     // Edit
+    {"~C~opy reply", "/copy"},
+    {"New ~c~onversation", "/clear"},           // Session
+    {"C~o~mpact", "/compact"},
+    {"Con~t~ext", "/context"},
+    {"Re~v~iew changes", "/review"},
+    {"~D~iff", "/diff"},
+    {"Back~g~round tasks", "/tasks"},
+    {"Suba~g~ents", "/agents"},
+    {"~P~lan mode", "/plan"},
+    {"~M~emory...", "/memory"},
+    {"~I~nit GEMINI.md", "/init"},
+    {"~A~dd folder...", "/add-dir"},
+    {"~M~odel...", "/model"},                   // Options
+    {"~E~ffort...", "/effort"},
+    {"~F~ast mode", "/fast"},
+    {"~P~ermissions...", "/permissions"},
+    {"Execution m~o~de...", "/mode"},
+    {"Ke~y~bindings...", "/keybindings"},
+    {"MCP ser~v~ers...", "/mcp"},
+    {"~H~ooks...", "/hooks"},
+    {"Pl~u~gins...", "/plugins"},
+    {"S~k~ills...", "/skills"},
+    {"~C~onfig...", "/config"},
+    {"~U~sage", "/usage"},                      // Info
+    {"S~t~ats", "/stats"},
+    {"~C~hangelog", "/changelog"},
+    {"Antigravity ~s~tatus", "/status"},        // Help
+    {"Antigravity ~h~elp", "/help"},
+    {"Antigravity ~g~uide", "/antigravity-guide"},
+    {"Send ~f~eedback...", "/feedback"},
+};
+
+static_assert(std::size(claudeCommands) <= (cmAgy0 - cmClaude0), "Too many Claude commands");
+static_assert(std::size(agyCommands) <= (cmTheme0 - cmAgy0), "Too many Antigravity commands");
+
+static TMenuItem &claudeItem(const char *command)
 {
     for (size_t i = 0; i < std::size(claudeCommands); ++i)
         if (strcmp(claudeCommands[i].command, command) == 0)
             return *new TMenuItem(claudeCommands[i].label, ushort(cmClaude0 + i),
                                   kbNoKey);
     abort();
+}
+
+static TMenuItem &agyItem(const char *command)
+{
+    for (size_t i = 0; i < std::size(agyCommands); ++i)
+        if (strcmp(agyCommands[i].command, command) == 0)
+            return *new TMenuItem(agyCommands[i].label, ushort(cmAgy0 + i),
+                                  kbNoKey);
+    abort();
+}
+
+static TMenuItem &slashItem(SessionKind kind, const char *command)
+{
+    return kind == SessionKind::Antigravity ? agyItem(command) : claudeItem(command);
 }
 
 
@@ -315,18 +372,22 @@ int main(int argc, char **argv)
 {
     std::vector<std::string> dirs;
     bool noDtach = false;
+    SessionKind defaultKind = SessionKind::Claude;
     for (int i = 1; i < argc; ++i)
     {
         std::string a = argv[i];
         if (a == "--no-dtach")
             noDtach = true;
+        else if (a == "--agy" || a == "--antigravity")
+            defaultKind = SessionKind::Antigravity;
         else if (a == "-h" || a == "--help")
         {
-            printf("usage: tvclaude [--no-dtach] [folder...]\n\n"
-                   "Opens a Claude Code session per folder (default: the saved\n"
-                   "desktop, or one in the current folder). With dtach installed,\n"
-                   "runs under it: closing the terminal detaches, and running\n"
-                   "tvclaude again reattaches. --no-dtach runs it directly.\n");
+            printf("usage: tvclaude [--no-dtach] [--agy] [folder...]\n\n"
+                   "Opens a Claude Code (or Antigravity with --agy) session per\n"
+                   "folder (default: the saved desktop, or one in the current\n"
+                   "folder). With dtach installed, runs under it: closing the\n"
+                   "terminal detaches, and running tvclaude again reattaches.\n"
+                   "--no-dtach runs it directly.\n");
             return 0;
         }
         else
@@ -335,7 +396,7 @@ int main(int argc, char **argv)
     if (!noDtach)
         execUnderDtach(argc, argv);
     unsetenv("TVCLAUDE_NO_DTACH");   // Not passed on to the sessions.
-    TVTermApp app(dirs);
+    TVTermApp app(dirs, defaultKind);
     app.run();
     app.shutDown();
 }
@@ -399,7 +460,7 @@ static std::string configDir()
     return dir;
 }
 
-TVTermApp::TVTermApp(const std::vector<std::string> &dirs) :
+TVTermApp::TVTermApp(const std::vector<std::string> &dirs, SessionKind defaultKind) :
     TProgInit( &TVTermApp::initStatusLine,
                &TVTermApp::initMenuBar,
                &TVTermApp::initDeskTop
@@ -432,11 +493,13 @@ TVTermApp::TVTermApp(const std::vector<std::string> &dirs) :
     if (dirs.empty() && !restoreDesktop())
     {
         SessionSpec spec;
+        spec.kind = defaultKind;
         newSession(spec);
     }
     for (const auto &d : dirs)
     {
         SessionSpec spec;
+        spec.kind = defaultKind;
         spec.dir = expandHome(d);
         newSession(spec);
     }
@@ -444,12 +507,15 @@ TVTermApp::TVTermApp(const std::vector<std::string> &dirs) :
     if (dirs.size() > 1)
         arrange(Layout::TileCols);
 
+    syncClientMenus(true);
+
     // Views first drawn while the base class was being built used its
     // palette; draw everything again with the exact VGA one.
     redraw();
 }
 
-// A menu bar that refreshes File > Resume just before it opens.
+// A menu bar that refreshes client menus, File > Resume and Workspace just
+// before opening.
 class TVTermMenuBar : public TMenuBar
 {
 public:
@@ -463,12 +529,19 @@ public:
         bool opening =
                ev.what == evMouseDown
             || (ev.what == evKeyDown && ( ev.keyDown.keyCode == kbAltF ||
+                                          ev.keyDown.keyCode == kbAltE ||
+                                          ev.keyDown.keyCode == kbAltS ||
+                                          ev.keyDown.keyCode == kbAltO ||
+                                          ev.keyDown.keyCode == kbAltI ||
+                                          ev.keyDown.keyCode == kbAltW ||
                                           ev.keyDown.keyCode == kbAltK ||
+                                          ev.keyDown.keyCode == kbAltH ||
                                           ev.keyDown.keyCode == kbF10 ))
             || (ev.what == evCommand && ev.message.command == cmMenu);
         if (opening)
             if (auto *app = dynamic_cast<TVTermApp *>(TProgram::application))
             {
+                app->syncClientMenus();
                 app->refreshResumeMenu();
                 app->refreshWorkspaceMenu();
             }
@@ -543,71 +616,146 @@ void TVTermApp::setTheme(size_t index)
     saveOptions();
 }
 
-static const char resumeMenuName[] = "~R~esume";
+static const char fileMenuName[]      = "~F~ile";
+static const char editMenuName[]      = "~E~dit";
+static const char sessionMenuName[]   = "~S~ession";
+static const char optionsMenuName[]   = "~O~ptions";
+static const char infoMenuName[]      = "~I~nfo";
+static const char helpMenuName[]      = "~H~elp";
+static const char resumeMenuName[]    = "~R~esume";
 static const char workspaceMenuName[] = "Wor~k~space";
+
+static TMenu *buildFileMenu(SessionKind kind)
+{
+    bool agy = kind == SessionKind::Antigravity;
+    TMenuItem &clientItems = agy
+        ? (agyItem("/fork") + agyItem("/artifact"))
+        : claudeItem("/export");
+    return new TMenu(
+        *new TMenuItem("~N~ew Claude session...", cmNewClaude, kbF3, hcNoContext, "F3") +
+        *new TMenuItem("New Anti~g~ravity session...", cmNewAntigravity, kbShiftF3, hcNoContext, "Shift-F3") +
+        *new TMenuItem(resumeMenuName, kbNoKey,
+            new TMenu(*new TMenuItem("~M~ore sessions...", cmResumeMore, kbNoKey))) +
+        *new TMenuItem("New ~s~hell", cmNewShell, kbNoKey) +
+        newLine() +
+        *new TMenuItem("~A~ttach file(s)...", cmAttachFile, kbNoKey) +
+        clientItems +
+        newLine() +
+        *new TMenuItem("~C~hange dir...", cmChangeDir, kbNoKey) +
+        *new TMenuItem("~D~OS shell", cmDosShell, kbNoKey) +
+        newLine() +
+        *new TMenuItem("De~t~ach (keep running)", cmDetach, kbNoKey) +
+        *new TMenuItem("E~x~it", cmQuit, kbAltX, hcNoContext, "Alt-X")
+    );
+}
+
+static TMenu *buildEditMenu(SessionKind kind)
+{
+    bool agy = kind == SessionKind::Antigravity;
+    return new TMenu(
+        (agy ? agyItem("/undo") : claudeItem("/rewind")) +
+        newLine() +
+        slashItem(kind, "/copy") +
+        *new TMenuItem("~S~elect text", cmStartSelection, kbNoKey) +
+        *new TMenuItem("~P~aste", cmPaste, kbNoKey)
+    );
+}
+
+static TMenu *buildSessionMenu(SessionKind kind)
+{
+    bool agy = kind == SessionKind::Antigravity;
+    TMenuItem &reviewAndTasks = agy
+        ? (agyItem("/review") + agyItem("/diff") + agyItem("/tasks") + agyItem("/agents"))
+        : (claudeItem("/code-review") + claudeItem("/tasks"));
+    TMenuItem &workspaceItems = agy
+        ? (agyItem("/plan") + agyItem("/memory") + agyItem("/init") + agyItem("/add-dir"))
+        : (claudeItem("/memory") + claudeItem("/init") + claudeItem("/add-dir"));
+    return new TMenu(
+        *new TMenuItem("Session ~l~ist...", cmSessionList, kbAlt0, hcNoContext, "Alt-0") +
+        *new TMenuItem("Next ~n~eeding you", cmNextWaiting, kbF8, hcNoContext, "F8") +
+        *new TMenuItem("~R~ename...", cmRenameSession, kbNoKey) +
+        newLine() +
+        slashItem(kind, "/clear") +
+        slashItem(kind, "/compact") +
+        slashItem(kind, "/context") +
+        reviewAndTasks +
+        newLine() +
+        workspaceItems +
+        newLine() +
+        *new TMenuItem("New Claude ~s~ession...", cmNewClaude, kbF3, hcNoContext, "F3") +
+        *new TMenuItem("New Antigravity s~e~ssion...", cmNewAntigravity, kbShiftF3, hcNoContext, "Shift-F3")
+    );
+}
+
+static TMenu *buildOptionsMenu(SessionKind kind)
+{
+    bool agy = kind == SessionKind::Antigravity;
+    TMenuItem &modeItems = agy
+        ? (agyItem("/mode") + agyItem("/keybindings"))
+        : claudeItem("/output-style");
+    return new TMenu(
+        slashItem(kind, "/model") +
+        slashItem(kind, "/effort") +
+        slashItem(kind, "/fast") +
+        slashItem(kind, "/permissions") +
+        modeItems +
+        newLine() +
+        slashItem(kind, "/mcp") +
+        slashItem(kind, "/hooks") +
+        (agy ? agyItem("/plugins") : claudeItem("/plugin")) +
+        slashItem(kind, "/skills") +
+        newLine() +
+        slashItem(kind, "/config") +
+        newLine() +
+        *new TMenuItem("~T~heme", kbNoKey, themeMenu()) +
+        *new TMenuItem("On e~x~it...", cmExitOptions, kbNoKey)
+    );
+}
+
+static TMenu *buildInfoMenu(SessionKind kind)
+{
+    bool agy = kind == SessionKind::Antigravity;
+    TMenuItem &extra = agy
+        ? agyItem("/changelog")
+        : (claudeItem("/doctor") + claudeItem("/release-notes"));
+    return new TMenu(
+        slashItem(kind, "/usage") +
+        slashItem(kind, "/stats") +
+        newLine() +
+        extra
+    );
+}
+
+static TMenu *buildHelpMenu(SessionKind kind)
+{
+    bool agy = kind == SessionKind::Antigravity;
+    TMenuItem &clientHelp = agy
+        ? (agyItem("/status") + agyItem("/help") + agyItem("/antigravity-guide") + agyItem("/feedback"))
+        : (claudeItem("/status") + claudeItem("/help") + claudeItem("/feedback"));
+    return new TMenu(
+        *new TMenuItem("~A~bout...", cmAbout, kbNoKey) +
+        newLine() +
+        clientHelp
+    );
+}
+
+static TSubMenu &subMenuWith(const char *name, TKey key, TMenu *sub)
+{
+    auto *sm = new TSubMenu(name, key);
+    sm->subMenu = sub;
+    return *sm;
+}
 
 TMenuBar *TVTermApp::initMenuBar(TRect r)
 {
     r.b.y = r.a.y + 1;
+    SessionKind kind = SessionKind::Claude;
     return new TVTermMenuBar(r,
-        *new TSubMenu("~F~ile", kbAltF) +
-            *new TMenuItem("~N~ew Claude session...", cmNewClaude, kbF3, hcNoContext, "F3") +
-            *new TMenuItem(resumeMenuName, kbNoKey,
-                new TMenu(*new TMenuItem("~M~ore sessions...", cmResumeMore, kbNoKey))) +
-            *new TMenuItem("New ~s~hell", cmNewShell, kbNoKey) +
-            newLine() +
-            *new TMenuItem("~A~ttach file(s)...", cmAttachFile, kbNoKey) +
-            slashItem("/export") +
-            newLine() +
-            *new TMenuItem("~C~hange dir...", cmChangeDir, kbNoKey) +
-            *new TMenuItem("~D~OS shell", cmDosShell, kbNoKey) +
-            newLine() +
-            *new TMenuItem("De~t~ach (keep running)", cmDetach, kbNoKey) +
-            *new TMenuItem("E~x~it", cmQuit, kbAltX, hcNoContext, "Alt-X") +
-        *new TSubMenu("~E~dit", kbAltE) +
-            slashItem("/rewind") +
-            newLine() +
-            slashItem("/copy") +
-            *new TMenuItem("~S~elect text", cmStartSelection, kbNoKey) +
-            *new TMenuItem("~P~aste", cmPaste, kbNoKey) +
-        *new TSubMenu("~S~ession", kbAltS) +
-            *new TMenuItem("Session ~l~ist...", cmSessionList, kbAlt0, hcNoContext, "Alt-0") +
-            *new TMenuItem("Next ~n~eeding you", cmNextWaiting, kbF8, hcNoContext, "F8") +
-            *new TMenuItem("~R~ename...", cmRenameSession, kbNoKey) +
-            newLine() +
-            slashItem("/clear") +
-            slashItem("/compact") +
-            slashItem("/context") +
-            slashItem("/code-review") +
-            slashItem("/tasks") +
-            newLine() +
-            slashItem("/memory") +
-            slashItem("/init") +
-            slashItem("/add-dir") +
-            newLine() +
-            *new TMenuItem("New Claude ~s~ession...", cmNewClaude, kbF3, hcNoContext, "F3") +
-        *new TSubMenu("~O~ptions", kbAltO) +
-            slashItem("/model") +
-            slashItem("/effort") +
-            slashItem("/fast") +
-            slashItem("/permissions") +
-            slashItem("/output-style") +
-            newLine() +
-            slashItem("/mcp") +
-            slashItem("/hooks") +
-            slashItem("/plugin") +
-            slashItem("/skills") +
-            newLine() +
-            slashItem("/config") +
-            newLine() +
-            *new TMenuItem("~T~heme", kbNoKey, themeMenu()) +
-            *new TMenuItem("On e~x~it...", cmExitOptions, kbNoKey) +
-        *new TSubMenu("~I~nfo", kbAltI) +
-            slashItem("/usage") +
-            slashItem("/stats") +
-            newLine() +
-            slashItem("/doctor") +
-            slashItem("/release-notes") +
+        subMenuWith(fileMenuName, kbAltF, buildFileMenu(kind)) +
+        subMenuWith(editMenuName, kbAltE, buildEditMenu(kind)) +
+        subMenuWith(sessionMenuName, kbAltS, buildSessionMenu(kind)) +
+        subMenuWith(optionsMenuName, kbAltO, buildOptionsMenu(kind)) +
+        subMenuWith(infoMenuName, kbAltI, buildInfoMenu(kind)) +
         *new TSubMenu("~W~indow", kbAltW) +
             *new TMenuItem("~T~ile", cmTileCols, kbNoKey) +
             *new TMenuItem("Tile ~r~ows", cmTileRows, kbNoKey) +
@@ -624,13 +772,40 @@ TMenuBar *TVTermApp::initMenuBar(TRect r)
             *new TMenuItem("~N~ew workspace...", cmWsNew, kbNoKey) +
             *new TMenuItem("Next workspace", cmWsNext, kbF7, hcNoContext, "F7") +
             *new TMenuItem("Previous workspace", cmWsPrev, kbShiftF7, hcNoContext, "Shift-F7") +
-        *new TSubMenu("~H~elp", kbAltH) +
-            *new TMenuItem("~A~bout...", cmAbout, kbNoKey) +
-            newLine() +
-            slashItem("/status") +
-            slashItem("/help") +
-            slashItem("/feedback")
+        subMenuWith(helpMenuName, kbAltH, buildHelpMenu(kind))
         );
+}
+
+void TVTermApp::syncClientMenus(bool force)
+{
+    SessionKind want = menuClientKind;
+    if (deskTop)
+        if (auto *w = dynamic_cast<TerminalWindow *>(deskTop->current))
+            if (w->isAgent())
+                want = w->kind;
+    if (!force && want == menuClientKind)
+        return;
+    menuClientKind = want;
+    auto *bar = dynamic_cast<TVTermMenuBar *>(menuBar);
+    if (!bar || !bar->getMenu())
+        return;
+    for (TMenuItem *i = bar->getMenu()->items; i; i = i->next)
+    {
+        if (!i->name)
+            continue;
+        TMenu *replacement = nullptr;
+        if (strcmp(i->name, fileMenuName) == 0)         replacement = buildFileMenu(want);
+        else if (strcmp(i->name, editMenuName) == 0)    replacement = buildEditMenu(want);
+        else if (strcmp(i->name, sessionMenuName) == 0) replacement = buildSessionMenu(want);
+        else if (strcmp(i->name, optionsMenuName) == 0) replacement = buildOptionsMenu(want);
+        else if (strcmp(i->name, infoMenuName) == 0)    replacement = buildInfoMenu(want);
+        else if (strcmp(i->name, helpMenuName) == 0)    replacement = buildHelpMenu(want);
+        if (replacement)
+        {
+            delete i->subMenu;
+            i->subMenu = replacement;
+        }
+    }
 }
 
 TStatusLine *TVTermApp::initStatusLine(TRect r)
@@ -775,11 +950,12 @@ void TVTermApp::handleEvent(TEvent &event)
         case evCommand:
             switch (event.message.command)
             {
-                case cmNewClaude: newClaudeDialog(); break;
+                case cmNewClaude: newAgentDialog(SessionKind::Claude); break;
+                case cmNewAntigravity: newAgentDialog(SessionKind::Antigravity); break;
                 case cmNewShell:
                 {
                     SessionSpec spec;
-                    spec.isClaude = false;
+                    spec.kind = SessionKind::Shell;
                     newSession(spec);
                     break;
                 }
@@ -808,7 +984,10 @@ void TVTermApp::handleEvent(TEvent &event)
                         switchWorkspace(event.message.command - cmWs0);
                     else if ( event.message.command >= cmClaude0 &&
                               event.message.command < cmClaude0 + std::size(claudeCommands) )
-                        sendToClaude(claudeCommands[event.message.command - cmClaude0].command);
+                        sendToAgent(claudeCommands[event.message.command - cmClaude0].command);
+                    else if ( event.message.command >= cmAgy0 &&
+                              event.message.command < cmAgy0 + std::size(agyCommands) )
+                        sendToAgent(agyCommands[event.message.command - cmAgy0].command);
                     else if ( event.message.command >= cmTheme0 &&
                               event.message.command < cmTheme0 + themeCount )
                         setTheme(event.message.command - cmTheme0);
@@ -937,6 +1116,7 @@ void TVTermApp::idle()
     }
     checkCascade();
     checkTile();
+    syncClientMenus();
     // The Enter of a command typed by the Claude menu goes separately, so
     // Claude does not take the whole command for a paste.
     if (pendingEnterSession && now >= pendingEnterAt)
@@ -1034,7 +1214,7 @@ TerminalWindow *TVTermApp::newSession(const SessionSpec &aSpec)
         return nullptr;
     auto *w = new TerminalWindow(r, *termCtrl);
     w->sessionId = spec.id;
-    w->isClaude = spec.isClaude;
+    w->kind = spec.kind;
     w->dir = spec.dir.empty() ? currentDir() : spec.dir;
     w->name = baseName(w->dir);
     w->workspace = currentWs;
@@ -1042,12 +1222,14 @@ TerminalWindow *TVTermApp::newSession(const SessionSpec &aSpec)
     insertWindow(w);
     if (!restoring && layout != Layout::None)
         arrange(layout);
+    syncClientMenus();
     return w;
 }
 
-void TVTermApp::newClaudeDialog()
+void TVTermApp::newAgentDialog(SessionKind kind)
 {
-    TDialog *d = new TDialog(TRect(0, 0, 62, 11), "New Claude Session");
+    std::string title = std::string("New ") + clientName(kind) + " Session";
+    TDialog *d = new TDialog(TRect(0, 0, 62, 11), title.c_str());
     d->options |= ofCentered;
 
     TInputLine *folder = new TInputLine(TRect(3, 3, 59, 4), PATH_MAX);
@@ -1077,6 +1259,7 @@ void TVTermApp::newClaudeDialog()
     while (!dir.empty() && dir.back() == ' ')
         dir.pop_back();
     SessionSpec spec;
+    spec.kind = kind;
     spec.dir = expandHome(dir);
     spec.continueLast = cont;
     if (!spec.dir.empty())
@@ -1105,11 +1288,14 @@ void TVTermApp::sessionList()
             snprintf(num, sizeof(num), "%d", (int) w->number);
         else
             strcpy(num, " ");
-        std::string row = std::string(num) + "  " + (w->isClaude ? statusGlyph(w->status) : " ")
-                        + "  " + clipText(w->displayName(), 26);
+        std::string label = w->displayName();
+        if (w->isAntigravity())
+            label += " (agy)";
+        std::string row = std::string(num) + "  " + (w->isAgent() ? statusGlyph(w->status) : " ")
+                        + "  " + clipText(label, 26);
         if (row.size() < 34)
             row.resize(34, ' ');
-        std::string state = w->isClaude ? statusName(w->status) : "shell";
+        std::string state = w->isAgent() ? statusName(w->status) : "shell";
         state.resize(12, ' ');
         row += state + clipText(workspaces[w->workspace], 18);
         list->items.push_back(row);
@@ -1265,7 +1451,7 @@ void TVTermApp::about()
     snprintf(msg, sizeof(msg),
         "\003Turbo Vision Claude\n"
         "\003Build %s (%s), %s\n\n"
-        "\003Claude Code sessions in Turbo Vision windows.\n"
+        "\003Claude Code & Antigravity sessions in Turbo Vision.\n"
         "\003Built on tvterm by magiblot.",
         buildNumber, buildCommit, buildDate);
     TRect r(0, 0, 54, 11);
@@ -1327,8 +1513,11 @@ void TVTermApp::refreshResumeMenu()
     for (size_t i = 0; i < resumeEntries.size(); ++i)
     {
         const auto &s = resumeEntries[i];
+        std::string tag = s.kind == SessionKind::Antigravity
+            ? (s.cwd.empty() ? "agy" : baseName(s.cwd) + ", agy")
+            : baseName(s.cwd);
         std::string text = "~" + std::to_string(i + 1) + "~ " +
-            withoutTildes(clipText(s.title, 34)) + "  (" + withoutTildes(clipText(baseName(s.cwd), 16)) + ")";
+            withoutTildes(clipText(s.title, 34)) + "  (" + withoutTildes(clipText(tag, 16)) + ")";
         *tail = new TMenuItem(text.c_str(), (ushort) (cmResume0 + i), kbNoKey,
                               hcNoContext, ageText(s.modified).c_str());
         tail = &(*tail)->next;
@@ -1350,6 +1539,7 @@ void TVTermApp::resume(size_t index)
         return;
     const PastSession &s = resumeEntries[index];
     SessionSpec spec;
+    spec.kind = s.kind;
     spec.dir = s.cwd;
     spec.resumeId = s.id;
     newSession(spec);
@@ -1360,7 +1550,7 @@ void TVTermApp::resumeDialog()
     auto all = listPastSessions(200);
     if (all.empty())
     {
-        messageBox(mfInformation | mfOKButton, "No past Claude sessions found.");
+        messageBox(mfInformation | mfOKButton, "No past sessions found.");
         return;
     }
 
@@ -1373,13 +1563,16 @@ void TVTermApp::resumeDialog()
     {
         std::string age = ageText(s.modified);
         age.resize(8, ' ');
-        std::string folder = clipText(baseName(s.cwd), 16);
+        std::string tag = s.kind == SessionKind::Antigravity
+            ? (s.cwd.empty() ? "agy" : baseName(s.cwd) + " (agy)")
+            : baseName(s.cwd);
+        std::string folder = clipText(tag, 16);
         list->items.push_back(age + folder + std::string(17 - std::min<size_t>(16, cstrlen(folder.c_str())), ' ')
                               + clipText(s.title, 44));
     }
     list->setRange(list->items.size());
     d->insert(list);
-    d->insert(new TStaticText(TRect(3, 2, 74, 3), "When    Folder           Title"));
+    d->insert(new TStaticText(TRect(3, 2, 74, 3), "When    Folder / Client  Title"));
     d->insert(new TButton(TRect(50, 17, 62, 19), "~R~esume", cmOK, bfDefault));
     d->insert(new TButton(TRect(63, 17, 75, 19), "Cancel", cmCancel, bfNormal));
     list->select();
@@ -1394,6 +1587,7 @@ void TVTermApp::resumeDialog()
     if (result == cmOK && chosen >= 0 && (size_t) chosen < all.size())
     {
         SessionSpec spec;
+        spec.kind = all[chosen].kind;
         spec.dir = all[chosen].cwd;
         spec.resumeId = all[chosen].id;
         newSession(spec);
@@ -1429,10 +1623,13 @@ void TVTermApp::saveDesktop()
         if (w->isEnded())
             continue;
         TRect r = w->getBounds();
-        std::string conv = w->isClaude ? readConversationId(w->sessionId) : "";
+        std::string conv = w->isAgent() ? readConversationId(w->sessionId) : "";
         char bounds[64];
         snprintf(bounds, sizeof(bounds), "%d %d %d %d", r.a.x, r.a.y, r.b.x, r.b.y);
-        out += std::string(w->isClaude ? "claude" : "shell") + "\t" + bounds + "\t" +
+        const char *kindStr = w->kind == SessionKind::Claude      ? "claude"
+                            : w->kind == SessionKind::Antigravity ? "antigravity"
+                                                                  : "shell";
+        out += std::string(kindStr) + "\t" + bounds + "\t" +
                std::to_string((int) w->number) + "\t" + w->dir + "\t" + conv + "\t" +
                std::to_string(w->workspace) + "\t" + w->customName + "\n";
     }
@@ -1457,7 +1654,7 @@ bool TVTermApp::restoreDesktop()
     FILE *f = path.empty() ? nullptr : fopen(path.c_str(), "r");
     if (!f)
         return false;
-    struct Saved { bool isClaude; TRect bounds; short number; std::string dir, conv; int ws {0}; std::string name; };
+    struct Saved { SessionKind kind; TRect bounds; short number; std::string dir, conv; int ws {0}; std::string name; };
     std::vector<std::string> savedWs;
     int savedCurrent = 0;
     bool wasCascaded = false;
@@ -1494,7 +1691,9 @@ bool TVTermApp::restoreDesktop()
         if (fields.size() < 5)
             continue;
         Saved s;
-        s.isClaude = fields[0] == "claude";
+        s.kind = fields[0] == "claude"      ? SessionKind::Claude
+               : fields[0] == "antigravity" ? SessionKind::Antigravity
+                                            : SessionKind::Shell;
         int ax, ay, bx, by;
         if (sscanf(fields[1].c_str(), "%d %d %d %d", &ax, &ay, &bx, &by) != 4)
             continue;
@@ -1523,7 +1722,7 @@ bool TVTermApp::restoreDesktop()
     {
         const Saved &s = saved[i];
         SessionSpec spec;
-        spec.isClaude = s.isClaude;
+        spec.kind = s.kind;
         spec.dir = s.dir;
         spec.resumeId = s.conv;
         currentWs = s.ws;
@@ -1629,21 +1828,28 @@ void TVTermApp::refreshWorkspaceMenu()
 
 void TVTermApp::newWorkspaceDialog()
 {
-    TDialog *d = new TDialog(TRect(0, 0, 62, 12), "New Workspace");
+    TDialog *d = new TDialog(TRect(0, 0, 62, 15), "New Workspace");
     d->options |= ofCentered;
     TInputLine *name = new TInputLine(TRect(3, 3, 59, 4), 60);
     d->insert(name);
     d->insert(new TLabel(TRect(2, 2, 20, 3), "~N~ame:", name));
     TInputLine *folder = new TInputLine(TRect(3, 6, 59, 7), PATH_MAX);
     d->insert(folder);
-    d->insert(new TLabel(TRect(2, 5, 50, 6), "~F~older for a Claude session (optional):", folder));
-    d->insert(new TButton(TRect(37, 9, 47, 11), "O~K~", cmOK, bfDefault));
-    d->insert(new TButton(TRect(49, 9, 59, 11), "Cancel", cmCancel, bfNormal));
+    d->insert(new TLabel(TRect(2, 5, 50, 6), "~F~older for a session (optional):", folder));
+    auto *client = new TRadioButtons(TRect(3, 9, 59, 11),
+        new TSItem("C~l~aude",
+        new TSItem("~A~ntigravity", nullptr)));
+    d->insert(client);
+    d->insert(new TLabel(TRect(2, 8, 20, 9), "Client:", client));
+    d->insert(new TButton(TRect(37, 12, 47, 14), "O~K~", cmOK, bfDefault));
+    d->insert(new TButton(TRect(49, 12, 59, 14), "Cancel", cmCancel, bfNormal));
     d->selectNext(False);
 
     char buf[PATH_MAX] = {};
     strnzcpy(buf, lastDir.c_str(), sizeof(buf));
     folder->setData(buf);
+    ushort clientVal = menuClientKind == SessionKind::Antigravity ? 1 : 0;
+    client->setData(&clientVal);
 
     TView *p = validView(d);
     if (!p)
@@ -1651,6 +1857,7 @@ void TVTermApp::newWorkspaceDialog()
     ushort result = deskTop->execView(p);
     std::string wsName = name->data;
     std::string dir = folder->data;
+    client->getData(&clientVal);
     TObject::destroy(p);
     if (result != cmOK)
         return;
@@ -1672,6 +1879,7 @@ void TVTermApp::newWorkspaceDialog()
     {
         lastDir = dir;
         SessionSpec spec;
+        spec.kind = clientVal == 1 ? SessionKind::Antigravity : SessionKind::Claude;
         spec.dir = dir;
         newSession(spec);
     }
@@ -1692,7 +1900,7 @@ void TVTermApp::renameSession()
     TInputLine *in = new TInputLine(TRect(3, 3, 57, 4), 60);
     d->insert(in);
     d->insert(new TLabel(TRect(2, 2, 20, 3), "~N~ame:", in));
-    d->insert(new TStaticText(TRect(3, 4, 57, 5), "Leave empty to follow Claude's folder."));
+    d->insert(new TStaticText(TRect(3, 4, 57, 5), "Leave empty to follow the session's folder."));
     d->insert(new TButton(TRect(35, 6, 45, 8), "O~K~", cmOK, bfDefault));
     d->insert(new TButton(TRect(47, 6, 57, 8), "Cancel", cmCancel, bfNormal));
     d->selectNext(False);
@@ -1710,13 +1918,13 @@ void TVTermApp::renameSession()
     TObject::destroy(d);
 }
 
-void TVTermApp::sendToClaude(const char *command)
+void TVTermApp::sendToAgent(const char *command)
 {
     auto *w = dynamic_cast<TerminalWindow *>(deskTop->current);
-    if (!w || !w->isClaude || w->isEnded())
+    if (!w || !w->isAgent() || w->isEnded())
     {
         messageBox(mfInformation | mfOKButton,
-            "Select a Claude window first; %s goes to the window in front.", command);
+            "Select a Claude or Antigravity window first; %s goes to the window in front.", command);
         return;
     }
     for (const char *p = command; *p; ++p)
@@ -1828,10 +2036,10 @@ struct LabelLink : TLabel
 void TVTermApp::attachFile()
 {
     auto *w = dynamic_cast<TerminalWindow *>(deskTop->current);
-    if (!w || !w->isClaude || w->isEnded())
+    if (!w || !w->isAgent() || w->isEnded())
     {
         messageBox(mfInformation | mfOKButton,
-            "Select a Claude window first; the file goes to the window in front.");
+            "Select a Claude or Antigravity window first; the file goes to the window in front.");
         return;
     }
     std::string dir = attachDir;

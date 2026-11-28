@@ -19,6 +19,7 @@ enum : ushort
     cmCopySelection,
     cmCancelSelection,
     cmNewClaude,
+    cmNewAntigravity,
     cmNewShell,
     cmSessionList,
     cmNextWaiting,
@@ -34,7 +35,8 @@ enum : ushort
     cmWsNext,
     cmWsPrev,
     cmWs0 = 2210,     // ... cmWs0 + 8: Workspace > entries.
-    cmClaude0 = 2300, // ... Claude > entries (see claudeCommands in app.cc).
+    cmClaude0 = 2300, // ... Claude slash commands (see claudeCommands in app.cc).
+    cmAgy0 = 2350,    // ... Antigravity slash commands (see agyCommands in app.cc).
     cmTheme0 = 2400,  // ... Options > Theme entries (see themes in theme.cc).
 };
 

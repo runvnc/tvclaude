@@ -9,6 +9,16 @@
 #include <limits.h>
 #include <ctype.h>
 
+const char *clientName(SessionKind k) noexcept
+{
+    switch (k)
+    {
+        case SessionKind::Claude:      return "Claude";
+        case SessionKind::Antigravity: return "Antigravity";
+        default:                       return "Shell";
+    }
+}
+
 const char *statusGlyph(SessionStatus s) noexcept
 {
     switch (s)
@@ -113,23 +123,12 @@ std::string readSessionCwd(int id)
 
 std::string readConversationId(int id)
 {
-    FILE *f = fopen((statusFile(id) + ".start").c_str(), "r");
-    if (!f)
+    std::string path = statusFile(id) + ".start";
+    std::string sid = readHookField(path, "session_id");
+    if (sid.empty())
+        sid = readHookField(path, "conversationId");
+    if (sid.empty())
         return {};
-    char buf[8192];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = '\0';
-    const char *p = strstr(buf, "\"session_id\"");
-    if (!p)
-        return {};
-    p = strchr(p + 12, ':');
-    if (!p || !(p = strchr(p, '"')))
-        return {};
-    const char *end = strchr(++p, '"');
-    if (!end)
-        return {};
-    std::string sid(p, end);
     // A conversation id is a UUID; refuse anything that is not.
     for (char c : sid)
         if (!isxdigit((unsigned char) c) && c != '-')
@@ -213,6 +212,69 @@ void installClaudeTheme(const std::string &json)
     }
 }
 
+void installAntigravityHooks()
+{
+    const char *home = getenv("HOME");
+    if (!home || !*home)
+        return;
+    std::string geminiDir = std::string(home) + "/.gemini";
+    std::string configDir = geminiDir + "/config";
+    mkdir(geminiDir.c_str(), 0755);
+    mkdir(configDir.c_str(), 0755);
+    std::string path = configDir + "/hooks.json";
+
+    std::string current;
+    if (FILE *f = fopen(path.c_str(), "r"))
+    {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+            current.append(buf, n);
+        fclose(f);
+    }
+    if (current.find("\"tvclaude-status\"") != std::string::npos)
+        return;
+
+    static const char entry[] =
+        "  \"tvclaude-status\": {\n"
+        "    \"SessionStart\": [\n"
+        "      {\"type\": \"command\", \"command\": \"if [ -n \\\"$TURBO_STATUS_FILE\\\" ]; then cat > \\\"$TURBO_STATUS_FILE.start\\\"; printf idle > \\\"$TURBO_STATUS_FILE\\\"; fi; printf '{}'\"}\n"
+        "    ],\n"
+        "    \"PreInvocation\": [\n"
+        "      {\"type\": \"command\", \"command\": \"if [ -n \\\"$TURBO_STATUS_FILE\\\" ]; then printf working > \\\"$TURBO_STATUS_FILE\\\"; fi; printf '{}'\"}\n"
+        "    ],\n"
+        "    \"PreToolUse\": [\n"
+        "      {\"matcher\": \"ask_question\", \"hooks\": [{\"type\": \"command\", \"command\": \"if [ -n \\\"$TURBO_STATUS_FILE\\\" ]; then printf waiting > \\\"$TURBO_STATUS_FILE\\\"; fi; printf '{\\\"decision\\\":\\\"allow\\\"}'\"}]}\n"
+        "    ],\n"
+        "    \"PostToolUse\": [\n"
+        "      {\"matcher\": \"*\", \"hooks\": [{\"type\": \"command\", \"command\": \"if [ -n \\\"$TURBO_STATUS_FILE\\\" ]; then printf working > \\\"$TURBO_STATUS_FILE\\\"; fi; printf '{}'\" }]}\n"
+        "    ],\n"
+        "    \"Stop\": [\n"
+        "      {\"type\": \"command\", \"command\": \"if [ -n \\\"$TURBO_STATUS_FILE\\\" ]; then cat > \\\"$TURBO_STATUS_FILE.last\\\"; printf done > \\\"$TURBO_STATUS_FILE\\\"; fi; printf '{\\\"decision\\\":\\\"allow\\\"}'\"}\n"
+        "    ]\n"
+        "  }\n";
+
+    std::string next;
+    size_t close = current.rfind('}');
+    if (close == std::string::npos)
+    {
+        next = std::string("{\n") + entry + "}\n";
+    }
+    else
+    {
+        size_t prev = close;
+        while (prev > 0 && isspace((unsigned char) current[prev - 1]))
+            --prev;
+        bool hasEntries = prev > 0 && current[prev - 1] != '{';
+        next = current.substr(0, prev) + (hasEntries ? ",\n" : "\n") + entry + "}\n";
+    }
+    if (FILE *f = fopen(path.c_str(), "w"))
+    {
+        fputs(next.c_str(), f);
+        fclose(f);
+    }
+}
+
 // One hook entry: writes `state` into the session's status file.
 static std::string hook(const char *state)
 {
@@ -264,13 +326,24 @@ SessionEmulatorFactory::SessionEmulatorFactory(const SessionSpec &spec)
     add("TURBOVISION", "1");
     if (!spec.dir.empty())
         add("TURBO_CWD", spec.dir);
-    if (spec.isClaude)
+    if (spec.kind == SessionKind::Claude)
     {
         add("TURBO_STATUS_FILE", statusFile(spec.id));
         std::string cmd = "exec claude --settings '" + hookSettings() + "'";
         const std::string &plugin = bundledPluginDir();
         if (!plugin.empty())
             cmd += " --plugin-dir '" + plugin + "'";
+        if (!spec.resumeId.empty() && spec.resumeId.find('\'') == std::string::npos)
+            cmd += " --resume '" + spec.resumeId + "'";
+        else if (spec.continueLast)
+            cmd += " --continue";
+        add("TURBO_CMD", cmd);
+    }
+    else if (spec.kind == SessionKind::Antigravity)
+    {
+        installAntigravityHooks();
+        add("TURBO_STATUS_FILE", statusFile(spec.id));
+        std::string cmd = "exec agy";
         if (!spec.resumeId.empty() && spec.resumeId.find('\'') == std::string::npos)
             cmd += " --resume '" + spec.resumeId + "'";
         else if (spec.continueLast)

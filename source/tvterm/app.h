@@ -18,7 +18,7 @@ struct TVTermApp : public TApplication
 {
     static TCommandSet tileCmds;
 
-    TVTermApp(const std::vector<std::string> &dirs);
+    TVTermApp(const std::vector<std::string> &dirs, SessionKind defaultKind = SessionKind::Claude);
     static TStatusLine* initStatusLine(TRect r);
     static TMenuBar* initMenuBar(TRect r);
     static TDeskTop* initDeskTop(TRect r);
@@ -38,7 +38,7 @@ struct TVTermApp : public TApplication
     // Command handlers
 
     TerminalWindow *newSession(const SessionSpec &spec);
-    void newClaudeDialog();
+    void newAgentDialog(SessionKind kind);
     void sessionList();
     void nextWaiting();
     void changeDir();
@@ -63,8 +63,10 @@ struct TVTermApp : public TApplication
     bool detach();
     void renameSession();
 
-    // Claude menu: types a slash command into the current Claude window.
-    void sendToClaude(const char *command);
+    // Client menus: types a slash command into the current Claude or
+    // Antigravity window, and switches client-specific menus when focus moves.
+    void sendToAgent(const char *command);
+    void syncClientMenus(bool force = false);
     void resume(size_t index);
     void resumeDialog();
 
@@ -110,6 +112,7 @@ struct TVTermApp : public TApplication
 private:
 
     SessionIndicator *indicator {nullptr};
+    SessionKind menuClientKind {SessionKind::Claude};
     int nextSessionId {1};
     std::string lastDir;
     long long lastPollMs {0};

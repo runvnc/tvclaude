@@ -90,19 +90,21 @@ const char *TerminalWindow::getTitle(short maxSize)
 {
     const char *term = Super::getTitle(maxSize);
     titleBuf.clear();
-    if (isClaude)
+    if (isAgent())
     {
         titleBuf += statusGlyph(status);
         titleBuf += ' ';
     }
     titleBuf += displayName().empty() ? "Terminal" : displayName();
-    if (isClaude && status != SessionStatus::None)
+    if (isAntigravity())
+        titleBuf += " (agy)";
+    if (isAgent() && status != SessionStatus::None)
     {
         titleBuf += " [";
         titleBuf += statusName(status);
         titleBuf += ']';
     }
-    if (isClaude && !description.get().empty())
+    if (isClaude() && !description.get().empty())
     {
         titleBuf += " - ";
         titleBuf += description.get();
@@ -134,7 +136,7 @@ static std::string lastPart(const std::string &path)
 
 bool TerminalWindow::refreshStatus()
 {
-    if (!isClaude)
+    if (!isAgent())
         return false;
     std::string now = readSessionCwd(sessionId);
     if (!now.empty() && now != cwd)
@@ -144,7 +146,7 @@ bool TerminalWindow::refreshStatus()
         if (customName.empty() && frame)
             frame->drawView();
     }
-    if (description.update(dir, readConversationId(sessionId)) && frame)
+    if (isClaude() && description.update(dir, readConversationId(sessionId)) && frame)
         frame->drawView();
     SessionStatus s = isDisconnected() ? SessionStatus::Ended : readStatus(sessionId);
     if (s == status)

@@ -6,13 +6,28 @@
 #include <string>
 #include <vector>
 
-// What a Claude session is doing, as its hooks last reported it.
+// Which client a window runs.
+enum class SessionKind
+{
+    Claude,
+    Antigravity,
+    Shell,
+};
+
+inline bool isAgentKind(SessionKind k) noexcept
+{
+    return k != SessionKind::Shell;
+}
+
+const char *clientName(SessionKind) noexcept;
+
+// What an agent session is doing, as its hooks last reported it.
 enum class SessionStatus
 {
-    None,       // A plain shell, or Claude has not reported yet.
+    None,       // A plain shell, or the client has not reported yet.
     Idle,       // Started, nothing asked yet.
-    Working,    // Claude is on a turn.
-    Waiting,    // Claude needs the person: a permission prompt or a question.
+    Working,    // Agent is on a turn.
+    Waiting,    // Agent needs the person: a permission prompt or a question.
     Done,       // The turn finished; the answer is waiting to be read.
     Ended,      // The process exited.
 };
@@ -23,10 +38,10 @@ const char *statusName(SessionStatus) noexcept;
 // What to start in a new window.
 struct SessionSpec
 {
-    bool isClaude {true};
+    SessionKind kind {SessionKind::Claude};
     std::string dir;        // Working folder; empty for the current one.
     bool continueLast {false};
-    std::string resumeId;   // `claude --resume <id>` when not empty.
+    std::string resumeId;   // `--resume <id>` when not empty.
     int id {0};             // Unique per process; names the status file.
 };
 
@@ -55,6 +70,11 @@ SessionStatus readStatus(int id);
 // Writes the tvclaude Claude Code theme to ~/.claude/themes when missing
 // or out of date. Sessions select it with --settings.
 void installClaudeTheme(const std::string &json);
+
+// Ensures ~/.gemini/config/hooks.json has the tvclaude status hook so
+// Antigravity sessions report status, cwd and conversation id (no-op outside
+// tvclaude because the hook checks $TURBO_STATUS_FILE).
+void installAntigravityHooks();
 
 // The id of the Claude conversation session `id` is running (from its
 // SessionStart hook), for `claude --resume`; empty when unknown.

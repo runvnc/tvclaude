@@ -1,8 +1,8 @@
 # tvclaude
 
-Claude Code sessions in Turbo Vision windows: a blue DOS-style desktop with a
-menu bar, numbered overlapping windows and a status line, in the spirit of
-Turbo Pascal and Turbo C++.
+Claude Code and Antigravity CLI (`agy`) sessions in Turbo Vision windows: a
+blue DOS-style desktop with a menu bar, numbered overlapping windows and a
+status line, in the spirit of Turbo Pascal and Turbo C++.
 
 ![Two Claude Code sessions working side by side in tvclaude](demo/demo.gif)
 
@@ -13,23 +13,25 @@ README is in [README.tvterm.md](README.tvterm.md).
 
 ## Features
 
-- **Several Claude sessions at once**, each in its own window. Tile, cascade,
-  zoom (F5), next (F6), close (Alt-F3), and Alt-1…9 to jump to a window.
-- **Session status at a glance.** Each session reports, through Claude Code
-  hooks, whether it is working (●), needs you (!), is done (✓) or idle (○).
-  The window title shows it, the menu bar counts it, the **Session List**
-  (Alt-0) lists every session, and **F8** jumps to the next one that needs you.
-- **Window names**: a Claude window is named after the folder Claude is
-  working in, and follows it when Claude `cd`s elsewhere. Session > Rename
-  gives a window your own name (leave it empty to go back to the folder);
-  the name is saved with the desktop. After the name, the title shows what
-  the conversation is about, as /resume lists it (its /rename title, else
-  Claude's own title, else the last prompt).
+- **Several Claude and Antigravity sessions at once**, each in its own window.
+  Tile, cascade, zoom (F5), next (F6), close (Alt-F3), and Alt-1…9 to jump to
+  a window. Antigravity windows are tagged `(agy)`.
+- **Session status at a glance.** Each session reports, through Claude Code or
+  Antigravity hooks, whether it is working (●), needs you (!), is done (✓) or
+  idle (○). The window title shows it, the menu bar counts it, the **Session
+  List** (Alt-0) lists every session, and **F8** jumps to the next one that
+  needs you.
+- **Window names**: a session window is named after the folder it is working
+  in, and follows it when it `cd`s elsewhere. Session > Rename gives a window
+  your own name (leave it empty to go back to the folder); the name is saved
+  with the desktop. After the name, Claude titles show what the conversation is
+  about, as /resume lists it (its /rename title, else Claude's own title, else
+  the last prompt).
 - **Workspaces**: separate desktops of windows, e.g. one per project.
-  Workspace > New workspace names one and can start a Claude session in its
-  folder; F7 / Shift-F7 or the Workspace menu switch between them. Every
-  session keeps running while hidden; the Session List and F8 reach sessions
-  in any workspace, and the menu bar shows the workspace on screen.
+  Workspace > New workspace names one and can start a Claude or Antigravity
+  session in its folder; F7 / Shift-F7 or the Workspace menu switch between
+  them. Every session keeps running while hidden; the Session List and F8 reach
+  sessions in any workspace, and the menu bar shows the workspace on screen.
 - **Cascade that stays readable**: after Window > Cascade, bringing a window
   forward re-cascades in the new order, so every title bar stays in view.
   Moving or resizing a window by hand leaves cascade mode.
@@ -37,11 +39,15 @@ README is in [README.tvterm.md](README.tvterm.md).
   cascaded in with the others, whichever you picked last, instead of
   covering them. When tiled, closing a window tiles the rest again to fill
   its place. The choice is remembered between runs.
-- **New Claude session** (F3) asks for a folder and can continue the last
-  conversation there. **New shell** opens a plain terminal window.
-- **Resume** (File > Resume) lists your 9 most recent Claude conversations
-  by title, folder and age, from any project; **More sessions...** lists them
-  all. Each opens in a new window with `claude --resume`, in its folder.
+- **New Claude session** (F3) and **New Antigravity session** (Shift-F3) ask
+  for a folder and can continue the last conversation there. **New shell**
+  opens a plain terminal window.
+- **Resume** (File > Resume) lists your 9 most recent Claude and Antigravity
+  conversations by title, folder/client and age, from any project; **More
+  sessions...** lists them all. Each opens in a new window with
+  `claude --resume` or `agy --resume`.
+- **Dynamic menus**: client-specific menu items automatically switch when you
+  click into or focus a Claude or Antigravity window.
 - **Themes** (Options > Theme): the classic Turbo Vision colors, a softer
   Turbo Vision that is easier on the eyes, and other retro looks (Norton
   Commander, Commodore 64, green and amber phosphor), or modern ones
@@ -50,31 +56,29 @@ README is in [README.tvterm.md](README.tvterm.md).
   desktop, the text inside the session windows and Claude Code itself, in
   running sessions too, and is remembered between runs.
 - **The desktop comes back.** Like Turbo Pascal's `TURBO.DSK`, tvclaude
-  saves every workspace and window (folder, place, number and Claude
-  conversation) to
-  `~/.config/tvclaude/desktop` every few seconds and on exit. Started with
-  no folders, it reopens them, each resuming its conversation with
-  `claude --resume`.
+  saves every workspace and window (client, folder, place, number and
+  conversation) to `~/.config/tvclaude/desktop` every few seconds and on exit.
+  Started with no folders, it reopens them, each resuming its conversation with
+  `claude --resume` or `agy --resume`.
 - **Detach and reattach** with [dtach](https://github.com/crigler/dtach): run
   the desktop under dtach, close the terminal, and every session keeps running.
 
 ## Menus
 
-| Menu | Items |
+| Menu | Items (shared / Claude / Antigravity) |
 | --- | --- |
-| File | New Claude session (F3), Resume ▸, New shell, Attach file(s), Export conversation, Change dir, DOS shell, Detach, Exit (Alt-X) |
-| Edit | Undo (rewind), Copy reply, Select text, Paste |
-| Session | Session list (Alt-0), Next needing you (F8), Rename, New conversation, Compact, Context, Review changes, Background tasks, Memory, Init CLAUDE.md, Add folder, New Claude session |
-| Options | Model, Effort, Fast mode, Permissions, Output style, MCP servers, Hooks, Plugins, Skills, Config, Theme ▸ (Retro ▸, Modern ▸), On exit |
-| Info | Usage, Stats, Doctor, Release notes |
+| File | New Claude session (F3), New Antigravity session (Shift-F3), Resume ▸, New shell, Attach file(s), Export conversation *(Claude)* / Fork conversation & Artifacts *(Antigravity)*, Change dir, DOS shell, Detach, Exit (Alt-X) |
+| Edit | Undo (rewind) *(Claude)* / Undo *(Antigravity)*, Copy reply, Select text, Paste |
+| Session | Session list (Alt-0), Next needing you (F8), Rename, New conversation, Compact, Context, Review changes (`/code-review` / `/review`), Diff *(Antigravity)*, Background tasks, Subagents *(Antigravity)*, Plan mode *(Antigravity)*, Memory, Init CLAUDE.md / GEMINI.md, Add folder, New Claude session, New Antigravity session |
+| Options | Model, Effort, Fast mode, Permissions, Output style *(Claude)* / Execution mode & Keybindings *(Antigravity)*, MCP servers, Hooks, Plugins, Skills, Config, Theme ▸ (Retro ▸, Modern ▸), On exit |
+| Info | Usage, Stats, Doctor & Release notes *(Claude)* / Changelog *(Antigravity)* |
 | Workspace | New workspace, Rename, Close workspace, Next (F7), Previous (Shift-F7), one entry per workspace |
 | Window | Tile, Tile rows, Cascade, Size/Move (Ctrl-F5), Zoom (F5), Next (F6), Previous (Shift-F6), Close (Alt-F3), Grab input |
-| Help | About, Claude status, Claude help, Send feedback |
+| Help | About, Claude / Antigravity status, Claude / Antigravity help, Antigravity guide *(Antigravity)*, Send feedback |
 
-The Claude items (Export, Undo, Copy reply, the Claude items of the Session
-menu, the Options menu except Theme and On exit, the Info menu, and Claude
-status, help and feedback) type their slash command (`/export`, `/effort`,
-`/fast`, ...) into the Claude window in front.
+The client items type their slash command (`/export`, `/fork`, `/effort`,
+`/fast`, ...) into the Claude or Antigravity window in front, and the menus
+switch automatically when you focus a window running a different client.
 
 F10 opens the menu bar. The desktop keeps these keys for itself; every other
 key goes to the session in the front window.
@@ -90,13 +94,15 @@ cmake --build ./build
 
 Requirements: CMake, a C++14 compiler, `libncursesw`, optionally `libgpm`
 (Linux), Perl (for the bundled libvterm), and
-[Claude Code](https://code.claude.com) on your `PATH`.
+[Claude Code](https://code.claude.com) and/or
+[Antigravity CLI (`agy`)](https://antigravity.google) on your `PATH`.
 
 ## Running
 
 ```sh
 ./build/tvclaude                 # the saved desktop, or one session here
-./build/tvclaude ~/a ~/b ~/c     # one session per folder, tiled
+./build/tvclaude ~/a ~/b ~/c     # one Claude session per folder, tiled
+./build/tvclaude --agy ~/a ~/b   # one Antigravity session per folder, tiled
 ```
 
 **Keeping sessions running.** With [dtach](https://github.com/crigler/dtach)
@@ -150,10 +156,14 @@ several files at once works too.
 
 ## How it works
 
-- Each session runs `claude --settings '<json>' --plugin-dir plugin/`. The
-  settings select the `tvclaude` theme and add hooks that write the session's
-  state to a file under `$XDG_RUNTIME_DIR`; tvclaude polls those files.
-  Nothing in your own Claude Code settings changes.
+- Each Claude session runs `claude --settings '<json>' --plugin-dir plugin/`.
+  The settings select the `tvclaude` theme and add hooks that write the
+  session's state to a file under `$XDG_RUNTIME_DIR`; tvclaude polls those
+  files. Nothing in your own Claude Code settings changes.
+- Each Antigravity session runs `agy` (with `--continue` or `--resume <id>` as
+  needed) and ensures `~/.gemini/config/hooks.json` has a `tvclaude-status`
+  hook entry guarded by `$TURBO_STATUS_FILE` (a no-op outside tvclaude) to
+  report session status, `cwd`, and `conversationId`.
 - On start and on each theme change, tvclaude writes the matching Claude
   Code theme to `~/.claude/themes/tvclaude.json` (Claude Code reads themes
   only from there, and running sessions redraw when it changes). The chosen

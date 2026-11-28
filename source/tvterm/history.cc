@@ -128,6 +128,7 @@ void readSession(const std::string &path, const std::string &project,
     fclose(f);
 
     PastSession &s = entry.session;
+    s.kind = SessionKind::Claude;
     s.id = id;
     s.cwd = sessionDir(text, project);
     s.title = lastValue(text, "customTitle");
@@ -136,6 +137,79 @@ void readSession(const std::string &path, const std::string &project,
     if (s.title.empty())
         s.title = lastValue(text, "lastPrompt");
     entry.hasContent = !s.cwd.empty() && !s.title.empty();
+}
+
+bool isUuid(const std::string &s)
+{
+    if (s.size() < 8)
+        return false;
+    for (char c : s)
+        if (!isxdigit((unsigned char) c) && c != '-')
+            return false;
+    return true;
+}
+
+void readAntigravitySession(const std::string &path, const std::string &id, CacheEntry &entry)
+{
+    entry.session = {};
+    entry.hasContent = false;
+    FILE *f = fopen(path.c_str(), "r");
+    if (!f)
+        return;
+    // The first user prompt is near the top of transcript.jsonl.
+    char buf[32768];
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    std::string text(buf, n);
+
+    size_t at = text.find("\"type\":\"USER_INPUT\"");
+    if (at == std::string::npos)
+        return;
+    size_t contentAt = text.find("\"content\":\"", at);
+    if (contentAt == std::string::npos)
+        return;
+    const char *p = text.data() + contentAt + 11;
+    std::string prompt = jsonString(p, text.data() + text.size());
+
+    // Strip the <USER_REQUEST>...</USER_REQUEST> wrapper when present.
+    static const std::string openTag = "<USER_REQUEST>";
+    static const std::string closeTag = "</USER_REQUEST>";
+    size_t s = prompt.find(openTag);
+    if (s != std::string::npos)
+    {
+        s += openTag.size();
+        size_t e = prompt.find(closeTag, s);
+        prompt = e == std::string::npos ? prompt.substr(s) : prompt.substr(s, e - s);
+    }
+    // Collapse runs of whitespace and trim.
+    std::string clean;
+    bool inSpace = true;
+    for (unsigned char c : prompt)
+    {
+        if (isspace(c))
+        {
+            if (!inSpace)
+            {
+                clean += ' ';
+                inSpace = true;
+            }
+        }
+        else
+        {
+            clean += (char) c;
+            inSpace = false;
+        }
+    }
+    if (!clean.empty() && clean.back() == ' ')
+        clean.pop_back();
+    if (clean.empty())
+        return;
+
+    PastSession &ps = entry.session;
+    ps.kind = SessionKind::Antigravity;
+    ps.id = id;
+    ps.title = std::move(clean);
+    entry.hasContent = true;
 }
 
 } // namespace
@@ -149,35 +223,53 @@ std::vector<PastSession> listPastSessions(size_t limit)
     // Find every history file and its time first (cheap), then read only
     // the newest ones until `limit` have something to show: the files can
     // add up to hundreds of megabytes.
-    struct File { std::string path, project, id; time_t mtime; off_t size; };
+    struct File { SessionKind kind; std::string path, project, id; time_t mtime; off_t size; };
     std::vector<File> files;
     std::string root = std::string(home) + "/.claude/projects";
-    DIR *projects = opendir(root.c_str());
-    if (!projects)
-        return list;
-    while (dirent *p = readdir(projects))
+    if (DIR *projects = opendir(root.c_str()))
     {
-        if (p->d_name[0] == '.')
-            continue;
-        std::string dir = root + "/" + p->d_name;
-        DIR *d = opendir(dir.c_str());
-        if (!d)
-            continue;
-        while (dirent *e = readdir(d))
+        while (dirent *p = readdir(projects))
         {
-            std::string name = e->d_name;
-            if (name.size() < 7 || name.compare(name.size() - 6, 6, ".jsonl") != 0)
+            if (p->d_name[0] == '.')
                 continue;
-            std::string path = dir + "/" + name;
+            std::string dir = root + "/" + p->d_name;
+            DIR *d = opendir(dir.c_str());
+            if (!d)
+                continue;
+            while (dirent *e = readdir(d))
+            {
+                std::string name = e->d_name;
+                if (name.size() < 7 || name.compare(name.size() - 6, 6, ".jsonl") != 0)
+                    continue;
+                std::string path = dir + "/" + name;
+                struct stat st;
+                if (stat(path.c_str(), &st) != 0)
+                    continue;
+                files.push_back({SessionKind::Claude, path, p->d_name,
+                                 name.substr(0, name.size() - 6), st.st_mtime, st.st_size});
+            }
+            closedir(d);
+        }
+        closedir(projects);
+    }
+    std::string agyRoot = std::string(home) + "/.gemini/antigravity-cli/brain";
+    if (DIR *brain = opendir(agyRoot.c_str()))
+    {
+        while (dirent *e = readdir(brain))
+        {
+            if (e->d_name[0] == '.')
+                continue;
+            std::string id = e->d_name;
+            if (!isUuid(id))
+                continue;
+            std::string path = agyRoot + "/" + id + "/.system_generated/logs/transcript.jsonl";
             struct stat st;
             if (stat(path.c_str(), &st) != 0)
                 continue;
-            files.push_back({path, p->d_name, name.substr(0, name.size() - 6),
-                             st.st_mtime, st.st_size});
+            files.push_back({SessionKind::Antigravity, path, {}, id, st.st_mtime, st.st_size});
         }
-        closedir(d);
+        closedir(brain);
     }
-    closedir(projects);
     std::sort(files.begin(), files.end(), [] (auto &a, auto &b) {
         return a.mtime > b.mtime;
     });
@@ -190,7 +282,10 @@ std::vector<PastSession> listPastSessions(size_t limit)
         {
             entry.mtime = f.mtime;
             entry.size = f.size;
-            readSession(f.path, f.project, f.id, entry);
+            if (f.kind == SessionKind::Antigravity)
+                readAntigravitySession(f.path, f.id, entry);
+            else
+                readSession(f.path, f.project, f.id, entry);
         }
         if (entry.hasContent)
         {

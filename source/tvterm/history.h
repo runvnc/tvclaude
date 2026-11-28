@@ -1,17 +1,20 @@
 #ifndef TVTERM_HISTORY_H
 #define TVTERM_HISTORY_H
 
+#include "session.h"
 #include <string>
 #include <vector>
 #include <time.h>
 
-// One past Claude Code conversation, as `claude --resume` lists them: read
-// from ~/.claude/projects/<folder>/<session id>.jsonl.
+// One past Claude Code or Antigravity conversation, as `--resume` lists them:
+// read from ~/.claude/projects/<folder>/<id>.jsonl and
+// ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl.
 struct PastSession
 {
-    std::string id;      // The session id `claude --resume` takes.
-    std::string cwd;     // The folder it ran in.
-    std::string title;   // Its title, or the last prompt when it has none.
+    SessionKind kind {SessionKind::Claude};
+    std::string id;      // The session id `--resume` takes.
+    std::string cwd;     // The folder it ran in (empty when unknown).
+    std::string title;   // Its title, or the prompt when it has none.
     time_t modified {0};
 };
 
