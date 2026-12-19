@@ -48,12 +48,22 @@ public:
     bool refreshStatus();
 
     bool isEnded() const noexcept { return isDisconnected(); }
+    bool isZoomed() const noexcept;
+    void setZoomed(bool want);
+
+    // Shown in zoomed window title when not in cascade mode (e.g. "[1/4]").
+    int titleSessionIndex {0};
+    int titleSessionTotal {0};
+    bool showSessionCountInTitle {false};
+
+    // Short terminal/conversation description for menus and titles.
+    std::string sessionDescription() const;
 
 private:
 
     std::string titleBuf;
 
-    TRect getMaxBounds();
+    TRect getMaxBounds() const;
 };
 
 inline TerminalWindow::TerminalWindow( const TRect &bounds,

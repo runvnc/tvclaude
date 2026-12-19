@@ -77,13 +77,34 @@ void TerminalWindow::zoom()
         locate(zoomRect);
 }
 
-TRect TerminalWindow::getMaxBounds()
+bool TerminalWindow::isZoomed() const noexcept
+{
+    return getBounds() == getMaxBounds();
+}
+
+void TerminalWindow::setZoomed(bool want)
+{
+    if (want != isZoomed())
+        zoom();
+}
+
+TRect TerminalWindow::getMaxBounds() const
 {
     TPoint minSize, maxSize;
-    sizeLimits(minSize, maxSize);
+    const_cast<TerminalWindow *>(this)->sizeLimits(minSize, maxSize);
     TRect r(0, 0, maxSize.x, maxSize.y);
     r.move(-1, 0);
     return r;
+}
+
+std::string TerminalWindow::sessionDescription() const
+{
+    if (isClaude() && !description.get().empty())
+        return description.get();
+    const char *term = const_cast<TerminalWindow *>(this)->Super::getTitle(120);
+    if (term && *term)
+        return term;
+    return {};
 }
 
 const char *TerminalWindow::getTitle(short maxSize)
@@ -94,6 +115,13 @@ const char *TerminalWindow::getTitle(short maxSize)
     {
         titleBuf += statusGlyph(status);
         titleBuf += ' ';
+    }
+    if (showSessionCountInTitle && titleSessionTotal > 0 && isZoomed())
+    {
+        titleBuf += '[';
+        if (titleSessionIndex > 0)
+            titleBuf += std::to_string(titleSessionIndex) + "/";
+        titleBuf += std::to_string(titleSessionTotal) + "] ";
     }
     titleBuf += displayName().empty() ? "Terminal" : displayName();
     if (isAntigravity())

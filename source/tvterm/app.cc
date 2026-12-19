@@ -36,6 +36,8 @@
 #include "apputil.h"
 #include "history.h"
 #include "theme.h"
+#include "qrcode.h"
+#include "webterm.h"
 #include <tvterm/termctrl.h>
 #include <tvterm/vtermemu.h>
 
@@ -248,6 +250,7 @@ public:
     int working {0}, waiting {0}, done {0};
     std::string workspace;
     int workspaceCount {1};
+    bool compact {false};
 
     SessionIndicator(const TRect &r) noexcept : TView(r)
     {
@@ -263,6 +266,23 @@ public:
 
         struct Piece { std::string text; TColorAttr attr; };
         std::vector<Piece> pieces;
+        if (compact)
+        {
+            if (waiting)
+                pieces.push_back({"!" + std::to_string(waiting), alarm});
+            if (working)
+                pieces.push_back({"\xE2\x97\x8F" + std::to_string(working), normal});
+            if (done)
+                pieces.push_back({"\xE2\x9C\x93" + std::to_string(done), ok});
+            int width = 0;
+            for (auto &p : pieces)
+                width += cstrlen(p.text.c_str()) + 1;
+            int x = std::max(0, size.x - width);
+            for (auto &p : pieces)
+                x += b.moveStr(x, p.text.c_str(), p.attr) + 1;
+            writeLine(0, 0, size.x, 1, b);
+            return;
+        }
         if (waiting)
             pieces.push_back({"! " + std::to_string(waiting) + " need you", alarm});
         if (working)
@@ -396,6 +416,12 @@ int main(int argc, char **argv)
     if (!noDtach)
         execUnderDtach(argc, argv);
     unsetenv("TVCLAUDE_NO_DTACH");   // Not passed on to the sessions.
+    if (!underDtach())
+    {
+        int rc = startBuiltinPtyProxyIfNeeded();
+        if (rc >= 0)
+            return rc;
+    }
     TVTermApp app(dirs, defaultKind);
     app.run();
     app.shutDown();
@@ -460,12 +486,38 @@ static std::string configDir()
     return dir;
 }
 
+static std::string gProxySock;
+static constexpr int kMobileWidth = 75;
+static int gMenuDepth = 0;
+static TDialog *gQrDialog = nullptr;
+static int gQrInitialClients = 0;
+
+static bool isUiBusy(TVTermApp *app)
+{
+    if (gMenuDepth > 0)
+        return true;
+    if (app->deskTop && app->deskTop->current && (app->deskTop->current->state & sfModal))
+        return true;
+    if (app->current && app->current != app->deskTop && (app->current->state & sfModal))
+        return true;
+    return false;
+}
+
+TVTermApp::~TVTermApp() = default;
+
 TVTermApp::TVTermApp(const std::vector<std::string> &dirs, SessionKind defaultKind) :
     TProgInit( &TVTermApp::initStatusLine,
                &TVTermApp::initMenuBar,
                &TVTermApp::initDeskTop
              )
 {
+    if (const char *ps = getenv("TVCLAUDE_PROXY_SOCK"); ps && *ps)
+    {
+        gProxySock = ps;
+        unsetenv("TVCLAUDE_PROXY_SOCK");
+    }
+    webTerm = std::make_unique<WebTermServer>();
+
     disableCommands(tileCmds);
     for (ushort cmd : TerminalWindow::appConsts.focusedCmds())
         disableCommand(cmd);
@@ -478,15 +530,6 @@ TVTermApp::TVTermApp(const std::vector<std::string> &dirs, SessionKind defaultKi
     if (!selectTheme(themeId))
         selectTheme((size_t) 0);
     themeChanged();
-
-    // Make room for the session counter at the right of the menu bar.
-    enum { indicatorWidth = 36 };
-    if (menuBar && size.x > indicatorWidth + 30)
-    {
-        menuBar->growTo(size.x - indicatorWidth, 1);
-        indicator = new SessionIndicator(TRect(size.x - indicatorWidth, 0, size.x, 1));
-        insert(indicator);
-    }
 
     lastDir = currentDir();
     restoring = true;
@@ -507,15 +550,17 @@ TVTermApp::TVTermApp(const std::vector<std::string> &dirs, SessionKind defaultKi
     if (dirs.size() > 1)
         arrange(Layout::TileCols);
 
+    updateMobileMode(true);
     syncClientMenus(true);
+    updateSessionTitles();
 
     // Views first drawn while the base class was being built used its
     // palette; draw everything again with the exact VGA one.
     redraw();
 }
 
-// A menu bar that refreshes client menus, File > Resume and Workspace just
-// before opening.
+// A menu bar that refreshes client menus, Sessions, File > Resume and
+// Workspace just before opening.
 class TVTermMenuBar : public TMenuBar
 {
 public:
@@ -542,9 +587,14 @@ public:
             if (auto *app = dynamic_cast<TVTermApp *>(TProgram::application))
             {
                 app->syncClientMenus();
+                app->refreshSessionsMenu();
                 app->refreshResumeMenu();
                 app->refreshWorkspaceMenu();
             }
+        struct DepthGuard {
+            DepthGuard() { ++gMenuDepth; }
+            ~DepthGuard() { --gMenuDepth; }
+        } guard;
         TMenuBar::handleEvent(ev);
     }
 };
@@ -618,7 +668,7 @@ void TVTermApp::setTheme(size_t index)
 
 static const char fileMenuName[]      = "~F~ile";
 static const char editMenuName[]      = "~E~dit";
-static const char sessionMenuName[]   = "~S~ession";
+static const char sessionMenuName[]   = "~S~essions";
 static const char optionsMenuName[]   = "~O~ptions";
 static const char infoMenuName[]      = "~I~nfo";
 static const char helpMenuName[]      = "~H~elp";
@@ -641,6 +691,7 @@ static TMenu *buildFileMenu(SessionKind kind)
         *new TMenuItem("~A~ttach file(s)...", cmAttachFile, kbNoKey) +
         clientItems +
         newLine() +
+        *new TMenuItem("~M~obile QR code...", cmWebTerminal, kbNoKey) +
         *new TMenuItem("~C~hange dir...", cmChangeDir, kbNoKey) +
         *new TMenuItem("~D~OS shell", cmDosShell, kbNoKey) +
         newLine() +
@@ -746,10 +797,9 @@ static TSubMenu &subMenuWith(const char *name, TKey key, TMenu *sub)
     return *sm;
 }
 
-TMenuBar *TVTermApp::initMenuBar(TRect r)
+static TMenuBar *buildDesktopMenuBar(TRect r, SessionKind kind)
 {
     r.b.y = r.a.y + 1;
-    SessionKind kind = SessionKind::Claude;
     return new TVTermMenuBar(r,
         subMenuWith(fileMenuName, kbAltF, buildFileMenu(kind)) +
         subMenuWith(editMenuName, kbAltE, buildEditMenu(kind)) +
@@ -776,8 +826,38 @@ TMenuBar *TVTermApp::initMenuBar(TRect r)
         );
 }
 
+static TMenuBar *buildMobileMenuBar(TRect r, SessionKind kind)
+{
+    r.b.y = r.a.y + 1;
+    return new TVTermMenuBar(r,
+        subMenuWith(fileMenuName, kbAltF, buildFileMenu(kind)) +
+        subMenuWith(sessionMenuName, kbAltS, buildSessionMenu(kind)) +
+        subMenuWith(optionsMenuName, kbAltO, buildOptionsMenu(kind)) +
+        subMenuWith(infoMenuName, kbAltI, buildInfoMenu(kind)) +
+        *new TSubMenu("~W~indow", kbAltW) +
+            *new TMenuItem("~N~ext", cmNext, kbF6, hcNoContext, "F6") +
+            *new TMenuItem("~P~revious", cmPrev, kbShiftF6, hcNoContext, "Shift-F6") +
+            *new TMenuItem("~Z~oom", cmZoom, kbF5, hcNoContext, "F5") +
+            *new TMenuItem("~C~lose", cmClose, kbAltF3, hcNoContext, "Alt-F3") +
+            newLine() +
+            *new TMenuItem("~T~ile", cmTileCols, kbNoKey) +
+            *new TMenuItem("C~a~scade", cmCascade, kbNoKey) +
+            *new TMenuItem("~G~rab input", cmGrabInput, kbNoKey) +
+            newLine() +
+            *new TMenuItem("Next wor~k~space", cmWsNext, kbF7, hcNoContext, "F7") +
+            *new TMenuItem("New wor~k~space...", cmWsNew, kbNoKey)
+        );
+}
+
+TMenuBar *TVTermApp::initMenuBar(TRect r)
+{
+    return buildDesktopMenuBar(r, SessionKind::Claude);
+}
+
 void TVTermApp::syncClientMenus(bool force)
 {
+    if (gMenuDepth > 0)
+        return;
     SessionKind want = menuClientKind;
     if (deskTop)
         if (auto *w = dynamic_cast<TerminalWindow *>(deskTop->current))
@@ -806,12 +886,28 @@ void TVTermApp::syncClientMenus(bool force)
             i->subMenu = replacement;
         }
     }
+    refreshSessionsMenu();
 }
 
-TStatusLine *TVTermApp::initStatusLine(TRect r)
+static TStatusLine *buildStatusLine(TRect r, bool mobile)
 {
     r.a.y = r.b.y - 1;
-    TStatusLine *statusLine = new TStatusLine(r,
+    TStatusDef &normalDef = mobile
+        ? (*new TStatusDef(0, 0xFFFF) +
+            *new TStatusItem("~M~enu", kbF10, cmMenu) +
+            *new TStatusItem("~S~ess", kbAlt0, cmSessionList) +
+            *new TStatusItem("~N~eeds!", kbF8, cmNextWaiting) +
+            *new TStatusItem("Ne~x~t", kbF6, cmNext) +
+            *new TStatusItem("Ne~w~", kbF3, cmNewClaude))
+        : (*new TStatusDef(0, 0xFFFF) +
+            *new TStatusItem("~F10~ Menu", kbF10, cmMenu) +
+            *new TStatusItem("~F3~ New", kbF3, cmNewClaude) +
+            *new TStatusItem("~Alt-0~ Sessions", kbAlt0, cmSessionList) +
+            *new TStatusItem("~F6~ Next", kbF6, cmNext) +
+            *new TStatusItem("~F8~ Needs you", kbF8, cmNextWaiting) +
+            *new TStatusItem("~F5~ Zoom", kbF5, cmZoom) +
+            *new TStatusItem("~Alt-X~ Exit", kbAltX, cmQuit));
+    TStatusLine *sl = new TStatusLine(r,
         *new TStatusDef(hcDragging, hcDragging) +
             *new TStatusItem("~\x18\x19\x1A\x1B~ Move", kbNoKey, 0) +
             *new TStatusItem("~Shift-\x18\x19\x1A\x1B~ Resize", kbNoKey, 0) +
@@ -823,17 +919,15 @@ TStatusLine *TVTermApp::initStatusLine(TRect r)
             *new TStatusItem("~Click & Drag~ Select Text", kbNoKey, 0) +
             *new TStatusItem("~Ctrl-C~ Copy", kbCtrlC, cmCopySelection) +
             *new TStatusItem("~Esc~ Cancel", kbEsc, cmCancelSelection) +
-        *new TStatusDef(0, 0xFFFF) +
-            *new TStatusItem("~F10~ Menu", kbF10, cmMenu) +
-            *new TStatusItem("~F3~ New", kbF3, cmNewClaude) +
-            *new TStatusItem("~Alt-0~ Sessions", kbAlt0, cmSessionList) +
-            *new TStatusItem("~F6~ Next", kbF6, cmNext) +
-            *new TStatusItem("~F8~ Needs you", kbF8, cmNextWaiting) +
-            *new TStatusItem("~F5~ Zoom", kbF5, cmZoom) +
-            *new TStatusItem("~Alt-X~ Exit", kbAltX, cmQuit)
+        normalDef
             );
-    statusLine->growMode = gfGrowLoY | gfGrowHiX | gfGrowHiY;
-    return statusLine;
+    sl->growMode = gfGrowLoY | gfGrowHiX | gfGrowHiY;
+    return sl;
+}
+
+TStatusLine *TVTermApp::initStatusLine(TRect r)
+{
+    return buildStatusLine(r, false);
 }
 
 TDeskTop *TVTermApp::initDeskTop(TRect r)
@@ -967,6 +1061,7 @@ void TVTermApp::handleEvent(TEvent &event)
                 case cmDetach: detach(); break;
                 case cmExitOptions: exitOptions(); break;
                 case cmAttachFile: attachFile(); break;
+                case cmWebTerminal: webTerminalDialog(); break;
                 case cmResumeMore: resumeDialog(); break;
                 case cmWsNew: newWorkspaceDialog(); break;
                 case cmWsRename: renameWorkspace(); break;
@@ -991,6 +1086,9 @@ void TVTermApp::handleEvent(TEvent &event)
                     else if ( event.message.command >= cmTheme0 &&
                               event.message.command < cmTheme0 + themeCount )
                         setTheme(event.message.command - cmTheme0);
+                    else if ( event.message.command >= cmSwitchSession0 &&
+                              event.message.command < cmSwitchSession0 + 30 )
+                        switchToSession(event.message.command - cmSwitchSession0);
                     else
                         handled = false;
                     break;
@@ -1109,13 +1207,27 @@ void TVTermApp::idle()
     message(this, evBroadcast, cmCheckTerminalUpdates, nullptr);
 
     long long now = nowMs();
+    if (gQrDialog && webTerm && webTerm->clientCount() > gQrInitialClients)
+        gQrDialog->endModal(cmOK);
+    if (size.x != lastScreenWidth && !isUiBusy(this))
+        updateMobileMode();
     if (now - lastPollMs >= 400)
     {
         lastPollMs = now;
         pollStatuses();
     }
-    checkCascade();
-    checkTile();
+    if (!mobileMode)
+    {
+        checkCascade();
+        checkTile();
+    }
+    else if (deskTop && !isUiBusy(this))
+    {
+        if (auto *w = dynamic_cast<TerminalWindow *>(deskTop->current))
+            if (!w->isZoomed())
+                w->setZoomed(true);
+    }
+    updateSessionTitles();
     syncClientMenus();
     // The Enter of a command typed by the Claude menu goes separately, so
     // Claude does not take the whole command for a paste.
@@ -1141,6 +1253,8 @@ void TVTermApp::idle()
 
 void TVTermApp::shutDown()
 {
+    if (webTerm)
+        webTerm->stop();
     cleanupStatusDir();
     TApplication::shutDown();
 }
@@ -1220,26 +1334,41 @@ TerminalWindow *TVTermApp::newSession(const SessionSpec &aSpec)
     w->workspace = currentWs;
     w->number = freeWindowNumber();
     insertWindow(w);
-    if (!restoring && layout != Layout::None)
-        arrange(layout);
+    if (!restoring)
+    {
+        if (mobileMode)
+            w->setZoomed(true);
+        else if (layout != Layout::None)
+            arrange(layout);
+    }
     syncClientMenus();
+    updateSessionTitles();
     return w;
+}
+
+static TRect clampedDialogRect(TView *desk, int wantW, int wantH)
+{
+    int maxW = desk ? std::max(28, (int) desk->size.x - 2) : wantW;
+    int maxH = desk ? std::max(9, (int) desk->size.y - 1) : wantH;
+    return TRect(0, 0, std::min(wantW, maxW), std::min(wantH, maxH));
 }
 
 void TVTermApp::newAgentDialog(SessionKind kind)
 {
     std::string title = std::string("New ") + clientName(kind) + " Session";
-    TDialog *d = new TDialog(TRect(0, 0, 62, 11), title.c_str());
+    TRect dr = clampedDialogRect(deskTop, 62, 11);
+    int W = dr.b.x;
+    TDialog *d = new TDialog(dr, title.c_str());
     d->options |= ofCentered;
 
-    TInputLine *folder = new TInputLine(TRect(3, 3, 59, 4), PATH_MAX);
+    TInputLine *folder = new TInputLine(TRect(3, 3, W - 3, 4), PATH_MAX);
     d->insert(folder);
-    d->insert(new TLabel(TRect(2, 2, 20, 3), "~F~older:", folder));
-    TCheckBoxes *opts = new TCheckBoxes(TRect(3, 5, 59, 6),
-        new TSItem("~C~ontinue last conversation here", nullptr));
+    d->insert(new TLabel(TRect(2, 2, std::min(20, W - 2), 3), "~F~older:", folder));
+    TCheckBoxes *opts = new TCheckBoxes(TRect(3, 5, W - 3, 6),
+        new TSItem("~C~ontinue last conversation", nullptr));
     d->insert(opts);
-    d->insert(new TButton(TRect(37, 8, 47, 10), "O~K~", cmOK, bfDefault));
-    d->insert(new TButton(TRect(49, 8, 59, 10), "Cancel", cmCancel, bfNormal));
+    d->insert(new TButton(TRect(std::max(2, W - 25), 8, std::max(12, W - 15), 10), "O~K~", cmOK, bfDefault));
+    d->insert(new TButton(TRect(std::max(14, W - 13), 8, std::max(24, W - 3), 10), "Cancel", cmCancel, bfNormal));
     d->selectNext(False);
 
     char buf[PATH_MAX] = {};
@@ -1276,11 +1405,15 @@ void TVTermApp::sessionList()
         return;
     }
 
-    TDialog *d = new TDialog(TRect(0, 0, 74, 18), "Session List");
+    TRect dr = clampedDialogRect(deskTop, 74, 18);
+    int W = dr.b.x, H = dr.b.y;
+    bool narrow = W < 62;
+    TDialog *d = new TDialog(dr, "Session List");
     d->options |= ofCentered;
-    TScrollBar *sb = new TScrollBar(TRect(70, 2, 71, 14));
+    TScrollBar *sb = new TScrollBar(TRect(W - 4, 2, W - 3, H - 4));
     d->insert(sb);
-    auto *list = new SessionListViewer(TRect(3, 2, 70, 14), sb);
+    auto *list = new SessionListViewer(TRect(3, 2, W - 4, H - 4), sb);
+    int listW = std::max(16, W - 7);
     for (auto *w : windows)
     {
         char num[8];
@@ -1291,19 +1424,31 @@ void TVTermApp::sessionList()
         std::string label = w->displayName();
         if (w->isAntigravity())
             label += " (agy)";
-        std::string row = std::string(num) + "  " + (w->isAgent() ? statusGlyph(w->status) : " ")
-                        + "  " + clipText(label, 26);
-        if (row.size() < 34)
-            row.resize(34, ' ');
-        std::string state = w->isAgent() ? statusName(w->status) : "shell";
-        state.resize(12, ' ');
-        row += state + clipText(workspaces[w->workspace], 18);
+        std::string row;
+        if (narrow)
+        {
+            row = std::string(w->isAgent() ? statusGlyph(w->status) : " ") + " " + label;
+            std::string desc = w->sessionDescription();
+            if (!desc.empty())
+                row += " - " + desc;
+            row = clipText(row, (size_t) listW);
+        }
+        else
+        {
+            row = std::string(num) + "  " + (w->isAgent() ? statusGlyph(w->status) : " ")
+                + "  " + clipText(label, 26);
+            if (row.size() < 34)
+                row.resize(34, ' ');
+            std::string state = w->isAgent() ? statusName(w->status) : "shell";
+            state.resize(12, ' ');
+            row += state + clipText(workspaces[w->workspace], 18);
+        }
         list->items.push_back(row);
     }
     list->setRange(list->items.size());
     d->insert(list);
-    d->insert(new TButton(TRect(47, 15, 59, 17), "~G~o to", cmOK, bfDefault));
-    d->insert(new TButton(TRect(60, 15, 71, 17), "Cancel", cmCancel, bfNormal));
+    d->insert(new TButton(TRect(std::max(2, W - 27), H - 3, std::max(14, W - 15), H - 1), "~G~o to", cmOK, bfDefault));
+    d->insert(new TButton(TRect(std::max(15, W - 14), H - 3, std::max(26, W - 3), H - 1), "Cancel", cmCancel, bfNormal));
     list->select();
 
     TView *p = validView(d);
@@ -1317,6 +1462,8 @@ void TVTermApp::sessionList()
     {
         switchWorkspace(windows[chosen]->workspace);
         windows[chosen]->select();
+        if (mobileMode)
+            windows[chosen]->setZoomed(true);
     }
 }
 
@@ -1330,6 +1477,8 @@ void TVTermApp::nextWaiting()
             {
                 switchWorkspace(windows[i]->workspace);
                 windows[i]->select();
+                if (mobileMode)
+                    windows[i]->setZoomed(true);
                 return;
             }
 }
@@ -1554,27 +1703,39 @@ void TVTermApp::resumeDialog()
         return;
     }
 
-    TDialog *d = new TDialog(TRect(0, 0, 78, 20), "Resume Session");
+    TRect dr = clampedDialogRect(deskTop, 78, 20);
+    int W = dr.b.x, H = dr.b.y;
+    bool narrow = W < 64;
+    TDialog *d = new TDialog(dr, "Resume Session");
     d->options |= ofCentered;
-    TScrollBar *sb = new TScrollBar(TRect(74, 3, 75, 16));
+    TScrollBar *sb = new TScrollBar(TRect(W - 4, 3, W - 3, H - 4));
     d->insert(sb);
-    auto *list = new SessionListViewer(TRect(3, 3, 74, 16), sb);
+    auto *list = new SessionListViewer(TRect(3, 3, W - 4, H - 4), sb);
+    int listW = std::max(16, W - 7);
     for (const auto &s : all)
     {
-        std::string age = ageText(s.modified);
-        age.resize(8, ' ');
         std::string tag = s.kind == SessionKind::Antigravity
             ? (s.cwd.empty() ? "agy" : baseName(s.cwd) + " (agy)")
             : baseName(s.cwd);
-        std::string folder = clipText(tag, 16);
-        list->items.push_back(age + folder + std::string(17 - std::min<size_t>(16, cstrlen(folder.c_str())), ' ')
-                              + clipText(s.title, 44));
+        if (narrow)
+        {
+            std::string row = clipText(tag, 12) + " - " + s.title;
+            list->items.push_back(clipText(row, (size_t) listW));
+        }
+        else
+        {
+            std::string age = ageText(s.modified);
+            age.resize(8, ' ');
+            std::string folder = clipText(tag, 16);
+            list->items.push_back(age + folder + std::string(17 - std::min<size_t>(16, cstrlen(folder.c_str())), ' ')
+                                  + clipText(s.title, 44));
+        }
     }
     list->setRange(list->items.size());
     d->insert(list);
-    d->insert(new TStaticText(TRect(3, 2, 74, 3), "When    Folder / Client  Title"));
-    d->insert(new TButton(TRect(50, 17, 62, 19), "~R~esume", cmOK, bfDefault));
-    d->insert(new TButton(TRect(63, 17, 75, 19), "Cancel", cmCancel, bfNormal));
+    d->insert(new TStaticText(TRect(3, 2, W - 4, 3), narrow ? "Folder - Title" : "When    Folder / Client  Title"));
+    d->insert(new TButton(TRect(std::max(2, W - 28), H - 3, std::max(14, W - 16), H - 1), "~R~esume", cmOK, bfDefault));
+    d->insert(new TButton(TRect(std::max(15, W - 15), H - 3, std::max(27, W - 3), H - 1), "Cancel", cmCancel, bfNormal));
     list->select();
 
     TView *p = validView(d);
@@ -1895,14 +2056,16 @@ void TVTermApp::renameSession()
     }
     char buf[61] = {};
     strnzcpy(buf, w->displayName().c_str(), sizeof(buf));
-    TDialog *d = new TDialog(TRect(0, 0, 60, 9), "Rename Session");
+    TRect dr = clampedDialogRect(deskTop, 60, 9);
+    int W = dr.b.x;
+    TDialog *d = new TDialog(dr, "Rename Session");
     d->options |= ofCentered;
-    TInputLine *in = new TInputLine(TRect(3, 3, 57, 4), 60);
+    TInputLine *in = new TInputLine(TRect(3, 3, W - 3, 4), 60);
     d->insert(in);
-    d->insert(new TLabel(TRect(2, 2, 20, 3), "~N~ame:", in));
-    d->insert(new TStaticText(TRect(3, 4, 57, 5), "Leave empty to follow the session's folder."));
-    d->insert(new TButton(TRect(35, 6, 45, 8), "O~K~", cmOK, bfDefault));
-    d->insert(new TButton(TRect(47, 6, 57, 8), "Cancel", cmCancel, bfNormal));
+    d->insert(new TLabel(TRect(2, 2, std::min(20, W - 2), 3), "~N~ame:", in));
+    d->insert(new TStaticText(TRect(3, 4, W - 3, 5), "Leave empty to follow folder."));
+    d->insert(new TButton(TRect(std::max(2, W - 25), 6, std::max(12, W - 15), 8), "O~K~", cmOK, bfDefault));
+    d->insert(new TButton(TRect(std::max(14, W - 13), 6, std::max(24, W - 3), 8), "Cancel", cmCancel, bfNormal));
     d->selectNext(False);
     d->setData(buf);
     if (execView(d) == cmOK)
@@ -2250,4 +2413,313 @@ void TVTermApp::checkCascade()
     // A window brought forward, opened or closed: cascade again.
     if (cur != cascadeFront || visible != cascadeBounds.size())
         cascadeWindows();
+}
+
+// ---------------------------------------------------------------------------
+// Mobile / narrow-screen adaptation, Sessions menu, and Web Terminal QR code.
+
+void TVTermApp::updateMobileMode(bool force)
+{
+    if (!force && isUiBusy(this))
+        return;
+    bool wantMobile = size.x < kMobileWidth;
+    bool modeChanged = force || (wantMobile != mobileMode);
+    bool widthChanged = (size.x != lastScreenWidth);
+    if (!modeChanged && !widthChanged)
+        return;
+
+    lastScreenWidth = size.x;
+    bool prevMobile = mobileMode;
+    mobileMode = wantMobile;
+
+    if (modeChanged)
+    {
+        themeItems.clear();
+        if (indicator)
+        {
+            remove(indicator);
+            TObject::destroy(indicator);
+            indicator = nullptr;
+        }
+        if (menuBar)
+        {
+            remove(menuBar);
+            TObject::destroy(menuBar);
+            menuBar = nullptr;
+        }
+        TRect mr(0, 0, size.x, 1);
+        menuBar = mobileMode ? buildMobileMenuBar(mr, menuClientKind)
+                             : buildDesktopMenuBar(mr, menuClientKind);
+        insert(menuBar);
+
+        if (statusLine)
+        {
+            remove(statusLine);
+            TObject::destroy(statusLine);
+            statusLine = nullptr;
+        }
+        TRect sr(0, size.y - 1, size.x, size.y);
+        statusLine = buildStatusLine(sr, mobileMode);
+        insert(statusLine);
+        if (deskTop)
+            deskTop->select();
+    }
+
+    // Position the session indicator on row 0 without crowding the menus.
+    int indW = 0;
+    if (mobileMode)
+    {
+        // Mobile menus (" File  Sessions  Options  Info  Window ") take ~40 cols.
+        if (size.x >= 48)
+            indW = std::min(16, size.x - 40);
+    }
+    else
+    {
+        enum { desktopIndW = 36 };
+        if (size.x > desktopIndW + 30)
+            indW = desktopIndW;
+    }
+
+    if (indW > 0)
+    {
+        if (menuBar)
+            menuBar->changeBounds(TRect(0, 0, size.x - indW, 1));
+        if (!indicator)
+        {
+            indicator = new SessionIndicator(TRect(size.x - indW, 0, size.x, 1));
+            insert(indicator);
+        }
+        else
+            indicator->changeBounds(TRect(size.x - indW, 0, size.x, 1));
+        indicator->compact = mobileMode;
+        indicator->drawView();
+    }
+    else
+    {
+        if (indicator)
+        {
+            remove(indicator);
+            TObject::destroy(indicator);
+            indicator = nullptr;
+        }
+        if (menuBar)
+            menuBar->changeBounds(TRect(0, 0, size.x, 1));
+    }
+
+    if (modeChanged && !restoring)
+    {
+        if (mobileMode)
+        {
+            cascaded = false;
+            if (deskTop)
+                if (auto *w = dynamic_cast<TerminalWindow *>(deskTop->current))
+                    w->setZoomed(true);
+        }
+        else if (prevMobile)
+        {
+            if (layout != Layout::None)
+                arrange(layout);
+            else if (deskTop)
+                if (auto *w = dynamic_cast<TerminalWindow *>(deskTop->current))
+                    w->setZoomed(false);
+        }
+    }
+
+    refreshSessionsMenu();
+    updateSessionTitles();
+    pollStatuses();
+    redraw();
+}
+
+void TVTermApp::updateSessionTitles()
+{
+    auto windows = sessionWindows();
+    if (windows.empty())
+        return;
+    // Stable ordering by sessionId so [1/4], [2/4] don't jump when switching.
+    std::sort(windows.begin(), windows.end(), [] (TerminalWindow *a, TerminalWindow *b) {
+        return a->sessionId < b->sessionId;
+    });
+    int total = (int) windows.size();
+    bool showCount = !cascaded;
+    for (int i = 0; i < total; ++i)
+    {
+        TerminalWindow *w = windows[i];
+        bool changed = (w->titleSessionIndex != i + 1)
+                    || (w->titleSessionTotal != total)
+                    || (w->showSessionCountInTitle != showCount);
+        if (changed)
+        {
+            w->titleSessionIndex = i + 1;
+            w->titleSessionTotal = total;
+            w->showSessionCountInTitle = showCount;
+            if (w->frame)
+                w->frame->drawView();
+        }
+    }
+}
+
+void TVTermApp::refreshSessionsMenu()
+{
+    auto *bar = dynamic_cast<TVTermMenuBar *>(menuBar);
+    if (!bar || !bar->getMenu())
+        return;
+    TMenuItem *sessItem = nullptr;
+    for (TMenuItem *i = bar->getMenu()->items; i; i = i->next)
+        if (i->name && strcmp(i->name, sessionMenuName) == 0)
+            sessItem = i;
+    if (!sessItem)
+        return;
+
+    auto windows = sessionWindows();
+    std::sort(windows.begin(), windows.end(), [] (TerminalWindow *a, TerminalWindow *b) {
+        if (a->workspace != b->workspace)
+            return a->workspace < b->workspace;
+        return a->sessionId < b->sessionId;
+    });
+
+    menuSessionIds.clear();
+    TView *front = deskTop ? deskTop->current : nullptr;
+    int maxTextW = std::max(22, std::min(56, (int) size.x - 10));
+
+    TMenuItem *head = nullptr, **tail = &head;
+    auto add = [&] (TMenuItem *item) { *tail = item; tail = &item->next; };
+
+    for (size_t i = 0; i < windows.size() && i < 30; ++i)
+    {
+        TerminalWindow *w = windows[i];
+        menuSessionIds.push_back(w->sessionId);
+        std::string label = (w->isAgent() ? std::string(statusGlyph(w->status)) + " " : "  ")
+                          + w->displayName();
+        if (w->isAntigravity())
+            label += " (agy)";
+        std::string desc = w->sessionDescription();
+        if (!desc.empty())
+            label += " - " + desc;
+        label = withoutTildes(clipText(label, (size_t) maxTextW));
+        const char *param = (w == front) ? "\xE2\x97\x84" : ""; // ◄
+        add(new TMenuItem(label.c_str(), ushort(cmSwitchSession0 + i), kbNoKey, hcNoContext, param));
+    }
+
+    if (head)
+        add(&newLine());
+
+    // Append standard session commands below the live session list.
+    TMenu *base = buildSessionMenu(menuClientKind);
+    if (base && base->items)
+    {
+        *tail = base->items;
+        base->items = nullptr;
+        delete base;
+    }
+
+    delete sessItem->subMenu;
+    sessItem->subMenu = new TMenu(*head);
+}
+
+void TVTermApp::switchToSession(size_t index)
+{
+    if (index >= menuSessionIds.size())
+        return;
+    int targetId = menuSessionIds[index];
+    for (auto *w : sessionWindows())
+        if (w->sessionId == targetId)
+        {
+            switchWorkspace(w->workspace);
+            w->select();
+            if (mobileMode)
+                w->setZoomed(true);
+            updateSessionTitles();
+            return;
+        }
+}
+
+class QrCodeView : public TView
+{
+public:
+    std::vector<std::string> lines;
+
+    QrCodeView(const TRect &r, std::vector<std::string> aLines) noexcept :
+        TView(r), lines(std::move(aLines)) {}
+
+    void draw() override
+    {
+        // Always high-contrast black-on-white regardless of active theme.
+        TColorAttr qrAttr(TColorRGB(0, 0, 0), TColorRGB(255, 255, 255));
+        for (int y = 0; y < size.y; ++y)
+        {
+            TDrawBuffer b;
+            b.moveChar(0, ' ', qrAttr, size.x);
+            if (y < (int) lines.size())
+                b.moveStr(0, lines[y].c_str(), qrAttr);
+            writeLine(0, y, size.x, 1, b);
+        }
+    }
+};
+
+void TVTermApp::webTerminalDialog()
+{
+    if (!webTerm)
+        webTerm = std::make_unique<WebTermServer>();
+
+    if (!webTerm->isRunning())
+    {
+        std::string dsock = underDtach() ? dtachSocket((int) getppid()) : std::string();
+        if (!webTerm->start(dsock, gProxySock, 9232))
+        {
+            messageBox(mfError | mfOKButton, "Could not start web terminal:\n%s",
+                       webTerm->lastError().c_str());
+            return;
+        }
+    }
+
+    std::string url = webTerm->url();
+    QrCode qr = encodeQrCode(url);
+    constexpr int quietZone = 2;
+    auto qrLines = renderQrHalfBlocks(qr, quietZone, false);
+    int qrW = qr.size > 0 ? (qr.size + 2 * quietZone) : 0;
+    int qrH = (int) qrLines.size();
+
+    int maxW = deskTop ? std::max(30, (int) deskTop->size.x - 2) : 60;
+    int maxH = deskTop ? std::max(10, (int) deskTop->size.y - 1) : 24;
+
+    bool showQr = (qrW > 0 && qrW + 4 <= maxW && qrH + 7 <= maxH);
+    int dlgW = std::min(maxW, std::max({36, (int) url.size() + 6, showQr ? qrW + 4 : 36}));
+    int dlgH = std::min(maxH, showQr ? qrH + 8 : 10);
+
+    TDialog *d = new TDialog(TRect(0, 0, dlgW, dlgH), "Mobile Web Terminal");
+    d->options |= ofCentered;
+
+    int y = 2;
+    if (showQr)
+    {
+        int qx = std::max(2, (dlgW - qrW) / 2);
+        d->insert(new QrCodeView(TRect(qx, y, qx + qrW, y + qrH), std::move(qrLines)));
+        y += qrH + 1;
+    }
+
+    std::string info = "\003" + url;
+    d->insert(new TStaticText(TRect(2, y, dlgW - 2, y + 1), info.c_str()));
+    ++y;
+
+    char statusBuf[128];
+    snprintf(statusBuf, sizeof(statusBuf), "\003%d mobile client%s connected",
+             webTerm->clientCount(), webTerm->clientCount() == 1 ? "" : "s");
+    d->insert(new TStaticText(TRect(2, y, dlgW - 2, y + 1), statusBuf));
+
+    int btnY = dlgH - 3;
+    int stopW = 15, closeW = 11;
+    int totalBtnW = stopW + 2 + closeW;
+    int bx = std::max(2, (dlgW - totalBtnW) / 2);
+    d->insert(new TButton(TRect(bx, btnY, bx + stopW, btnY + 2), "~S~top Server", cmNo, bfNormal));
+    d->insert(new TButton(TRect(bx + stopW + 2, btnY, bx + stopW + 2 + closeW, btnY + 2), "~C~lose", cmOK, bfDefault));
+
+    gQrInitialClients = webTerm->clientCount();
+    gQrDialog = d;
+    ushort res = deskTop->execView(d);
+    gQrDialog = nullptr;
+    TObject::destroy(d);
+
+    if (res == cmNo)
+        webTerm->stop();
 }

@@ -7,18 +7,21 @@
 
 #include "session.h"
 #include "history.h"
+#include <memory>
 #include <string>
 #include <vector>
 
 class TVTermDesk;
 class TerminalWindow;
 class SessionIndicator;
+class WebTermServer;
 
 struct TVTermApp : public TApplication
 {
     static TCommandSet tileCmds;
 
     TVTermApp(const std::vector<std::string> &dirs, SessionKind defaultKind = SessionKind::Claude);
+    ~TVTermApp();
     static TStatusLine* initStatusLine(TRect r);
     static TMenuBar* initMenuBar(TRect r);
     static TDeskTop* initDeskTop(TRect r);
@@ -74,6 +77,17 @@ struct TVTermApp : public TApplication
     // bar is about to open.
     void refreshResumeMenu();
 
+    // Fills Sessions menu with open sessions (including descriptions).
+    void refreshSessionsMenu();
+    void switchToSession(size_t index);
+
+    // Narrow / mobile-friendly UI adaptation (auto-zoom, compact menus/status).
+    void updateMobileMode(bool force = false);
+    void updateSessionTitles();
+
+    // Built-in web terminal server + QR code dialog.
+    void webTerminalDialog();
+
     // Workspaces: separate desktops of windows, e.g. one per project.
     // Switching hides one set and shows another; every session keeps running.
     void refreshWorkspaceMenu();
@@ -127,6 +141,10 @@ private:
     TView *cascadeFront {nullptr};
     TRect cascadeRect;            // The area cascaded into.
     std::vector<std::pair<TView *, TRect>> cascadeBounds;
+    bool mobileMode {false};
+    int lastScreenWidth {0};
+    std::vector<int> menuSessionIds;
+    std::unique_ptr<WebTermServer> webTerm;
 
     void pollStatuses();
     short freeWindowNumber();

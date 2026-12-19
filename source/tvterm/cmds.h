@@ -28,6 +28,7 @@ enum : ushort
     cmRenameSession,
     cmExitOptions,
     cmAttachFile,
+    cmWebTerminal,
     cmResume0 = 2100, // ... cmResume0 + 8: File > Resume entries.
     cmWsNew = 2200,
     cmWsRename,
@@ -38,6 +39,7 @@ enum : ushort
     cmClaude0 = 2300, // ... Claude slash commands (see claudeCommands in app.cc).
     cmAgy0 = 2350,    // ... Antigravity slash commands (see agyCommands in app.cc).
     cmTheme0 = 2400,  // ... Options > Theme entries (see themes in theme.cc).
+    cmSwitchSession0 = 2500, // ... cmSwitchSession0 + 29: Sessions menu entries.
 };
 
 enum : ushort
