@@ -694,6 +694,8 @@ const char kIndexHtml[] = R"HTML(<!doctype html>
 
   var ws = null;
   var fitTimer = null;
+  var reconnectTimer = null;
+  var reconnectDelay = 1000;
 
   function showBanner(msg) {
     bannerText.textContent = msg;
@@ -702,6 +704,23 @@ const char kIndexHtml[] = R"HTML(<!doctype html>
 
   function hideBanner() {
     banner.classList.remove('visible');
+  }
+
+  function clearReconnectTimer() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+
+  function scheduleReconnect() {
+    if (reconnectTimer) return;
+    if (document.visibilityState === 'hidden') return;
+    reconnectTimer = setTimeout(function () {
+      reconnectTimer = null;
+      connect(false);
+    }, reconnectDelay);
+    reconnectDelay = Math.min(5000, Math.round(reconnectDelay * 1.6));
   }
 
   function sendInput(str) {
@@ -750,21 +769,32 @@ const char kIndexHtml[] = R"HTML(<!doctype html>
     scheduleFit();
   }
 
-  function connect() {
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-      return;
+  function connect(force) {
+    clearReconnectTimer();
+    if (ws) {
+      if (!force && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      var old = ws;
+      ws = null;
+      old.onopen = old.onmessage = old.onclose = old.onerror = null;
+      try { old.close(); } catch (e) {}
     }
     var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    ws = new WebSocket(proto + location.host + '/ws');
-    ws.binaryType = 'arraybuffer';
+    var sock = new WebSocket(proto + location.host + '/ws');
+    sock.binaryType = 'arraybuffer';
+    ws = sock;
 
-    ws.onopen = function () {
+    sock.onopen = function () {
+      if (ws !== sock) return;
+      reconnectDelay = 1000;
       hideBanner();
       fitAndSync();
       term.focus();
     };
 
-    ws.onmessage = function (ev) {
+    sock.onmessage = function (ev) {
+      if (ws !== sock) return;
       if (ev.data instanceof ArrayBuffer) {
         term.write(new Uint8Array(ev.data));
       } else if (typeof ev.data === 'string') {
@@ -772,12 +802,16 @@ const char kIndexHtml[] = R"HTML(<!doctype html>
       }
     };
 
-    ws.onclose = function () {
-      showBanner('Disconnected from session');
+    sock.onclose = function () {
+      if (ws !== sock) return;
+      ws = null;
+      showBanner('Disconnected — reconnecting...');
+      scheduleReconnect();
     };
 
-    ws.onerror = function () {
-      showBanner('Connection error');
+    sock.onerror = function () {
+      if (ws !== sock) return;
+      showBanner('Connection lost — retrying...');
     };
   }
 
@@ -848,8 +882,8 @@ const char kIndexHtml[] = R"HTML(<!doctype html>
   bindActionBtn('font-inc', function () { adjustFont(1); });
 
   reconnectBtn.addEventListener('click', function () {
-    ws = null;
-    connect();
+    reconnectDelay = 1000;
+    connect(true);
   });
 
   // Touch vertical swipe -> SGR mouse wheel sequences (without blocking taps).
@@ -923,9 +957,22 @@ const char kIndexHtml[] = R"HTML(<!doctype html>
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', updateViewportHeight);
   }
+  function resumeConnection() {
+    if (document.visibilityState === 'hidden') return;
+    reconnectDelay = 1000;
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      connect(true);
+    } else if (ws.readyState === WebSocket.OPEN) {
+      fitAndSync();
+    }
+  }
+  document.addEventListener('visibilitychange', resumeConnection);
+  window.addEventListener('pageshow', resumeConnection);
+  window.addEventListener('focus', resumeConnection);
+  window.addEventListener('online', resumeConnection);
 
   fitAddon.fit();
-  connect();
+  connect(false);
 })();
 </script>
 </body>
@@ -1329,13 +1376,13 @@ void WebTermServer::acceptLoop() {
             setCloExec(cfd);
             disableSigPipeOnSocket(cfd);
             setTcpNoDelay(cfd);
+            int ka = 1;
+            setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &ka, sizeof(ka));
 
             auto done = std::make_shared<std::atomic<bool>>(false);
             try {
                 std::thread th([this, cfd, done]() {
-                    activeClients.fetch_add(1);
                     handleClient(cfd);
-                    activeClients.fetch_sub(1);
                     done->store(true);
                 });
                 registerClientThread(this, done, std::move(th));
@@ -1510,6 +1557,12 @@ void WebTermServer::handleClient(int clientFd) {
     if (!sendAll(clientFd, handshake.data(), handshake.size(), &running)) {
         return;
     }
+
+    struct ClientCountGuard {
+        std::atomic<int> &count;
+        ClientCountGuard(std::atomic<int> &c) : count(c) { count.fetch_add(1); }
+        ~ClientCountGuard() { count.fetch_sub(1); }
+    } clientCountGuard(activeClients);
 
     // Preserve any pipelined bytes sent immediately after HTTP headers.
     std::vector<uint8_t> wsIn;
@@ -1753,6 +1806,8 @@ void WebTermServer::handleClient(int clientFd) {
     }
 
     uint8_t ioBuf[16 * 1024];
+    auto lastClientActivity = std::chrono::steady_clock::now();
+    auto lastPingSent = lastClientActivity;
     while (running.load()) {
         struct pollfd pfds[2];
         pfds[0].fd = clientFd;
@@ -1769,7 +1824,17 @@ void WebTermServer::handleClient(int clientFd) {
             }
             break;
         }
+        auto now = std::chrono::steady_clock::now();
         if (pr == 0) {
+            if (now - lastClientActivity >= std::chrono::seconds(45)) {
+                break;
+            }
+            if (now - lastPingSent >= std::chrono::seconds(15)) {
+                lastPingSent = now;
+                if (!sendWsFrame(clientFd, 0x9u, nullptr, 0, &running)) {
+                    break;
+                }
+            }
             continue;
         }
 
@@ -1791,6 +1856,7 @@ void WebTermServer::handleClient(int clientFd) {
         if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             ssize_t n = recv(clientFd, ioBuf, sizeof(ioBuf), 0);
             if (n > 0) {
+                lastClientActivity = now;
                 wsIn.insert(wsIn.end(), ioBuf, ioBuf + n);
                 if (!processWsFrames()) {
                     break;

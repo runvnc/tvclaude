@@ -525,6 +525,7 @@ TVTermApp::TVTermApp(const std::vector<std::string> &dirs, SessionKind defaultKi
     if (!underDtach())
         disableCommand(cmDetach);
     loadOptions();
+    startWebTermIfEnabled();
     // The saved theme, else the classic one: the session windows' colors
     // and the Claude Code theme are set before any session starts.
     if (!selectTheme(themeId))
@@ -1543,6 +1544,8 @@ void TVTermApp::loadOptions()
         else if (l == "exit\task") exitChoice = ExitChoice::Ask;
         else if (l.rfind("attachdir\t", 0) == 0) attachDir = l.substr(10);
         else if (l.rfind("theme\t", 0) == 0) themeId = l.substr(6);
+        else if (l == "webterm\ton") webTermEnabled = true;
+        else if (l == "webterm\toff") webTermEnabled = false;
     }
     fclose(f);
 }
@@ -1559,6 +1562,7 @@ void TVTermApp::saveOptions()
         if (!attachDir.empty())
             fprintf(f, "attachdir\t%s\n", attachDir.c_str());
         fprintf(f, "theme\t%s\n", currentTheme().id);
+        fprintf(f, "webterm\t%s\n", webTermEnabled ? "on" : "off");
         fclose(f);
     }
 }
@@ -2657,6 +2661,19 @@ public:
     }
 };
 
+void TVTermApp::startWebTermIfEnabled()
+{
+    if (!webTermEnabled)
+        return;
+    if (!webTerm)
+        webTerm = std::make_unique<WebTermServer>();
+    if (!webTerm->isRunning())
+    {
+        std::string dsock = underDtach() ? dtachSocket((int) getppid()) : std::string();
+        webTerm->start(dsock, gProxySock, 9232);
+    }
+}
+
 void TVTermApp::webTerminalDialog()
 {
     if (!webTerm)
@@ -2671,6 +2688,11 @@ void TVTermApp::webTerminalDialog()
                        webTerm->lastError().c_str());
             return;
         }
+    }
+    if (!webTermEnabled)
+    {
+        webTermEnabled = true;
+        saveOptions();
     }
 
     std::string url = webTerm->url();
@@ -2721,5 +2743,12 @@ void TVTermApp::webTerminalDialog()
     TObject::destroy(d);
 
     if (res == cmNo)
+    {
         webTerm->stop();
+        if (webTermEnabled)
+        {
+            webTermEnabled = false;
+            saveOptions();
+        }
+    }
 }

@@ -86,6 +86,8 @@ struct TVTermApp : public TApplication
     void updateSessionTitles();
 
     // Built-in web terminal server + QR code dialog.
+    bool webTermEnabled {false};
+    void startWebTermIfEnabled();
     void webTerminalDialog();
 
     // Workspaces: separate desktops of windows, e.g. one per project.
